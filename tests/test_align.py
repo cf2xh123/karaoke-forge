@@ -21,9 +21,8 @@ def test_initial_alignment_preserves_real_word_ends_and_intra_line_pauses():
     ]
     result, _ = align_document(lyrics, recognized)
     tokens = result.lines[0].tokens
-    assert [(word.start, word.end) for word in tokens] == pytest.approx(
-        [(1, 1.2), (1.2, 1.4), (3, 3.5), (4, 4.4)]
-    )
+    assert [word.start for word in tokens] == pytest.approx([1, 1.2, 3, 4])
+    assert [word.end for word in tokens] == pytest.approx([1.2, 1.4, 3.5, 4.4])
 
 
 def test_missing_words_use_the_gap_between_trusted_spans_not_their_sung_duration():
@@ -168,9 +167,9 @@ def test_partial_asr_chorus_keeps_each_repeat_near_its_own_source_start():
     result, _ = refine_timed_document(lyrics, recognized)
     for line_index in range(3):
         start = 10 * (line_index + 1)
-        assert [(word.start, word.end) for word in result.lines[line_index].tokens] == pytest.approx(
-            [(start, start + .3), (start + .5, start + .8)]
-        )
+        tokens = result.lines[line_index].tokens
+        assert [word.start for word in tokens] == pytest.approx([start, start + .5])
+        assert [word.end for word in tokens] == pytest.approx([start + .3, start + .8])
     assert result.lines[3:] == lyrics.lines[3:]
 
 
