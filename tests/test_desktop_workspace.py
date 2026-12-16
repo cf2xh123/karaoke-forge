@@ -17,15 +17,19 @@ pytest.importorskip("PySide6")
 import karaoke_forge.desktop  # prepare Windows ICU before Qt
 
 # isort: split
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLineEdit, QMessageBox
 
+from karaoke_forge.ass import write_ass
 from karaoke_forge.desktop.app import MainWindow
+from karaoke_forge.desktop.project_dialog import ProjectDialog
+from karaoke_forge.desktop.quick_start import ProjectInputs
 from karaoke_forge.desktop.workspace import save_workspace_revision
 from karaoke_forge.formats import read_lyrics, write_json
 from karaoke_forge.models import KaraokeToken, LyricLine, LyricsDocument, PronunciationSpan
+from karaoke_forge.netease import NeteaseTrack
 from karaoke_forge.projects import (
     PROJECT_FILENAME,
     load_workspace_project,
@@ -235,6 +239,138 @@ def test_ctrl_n_and_top_new_button_use_the_same_local_dialog(window, qt_app, mon
     QTest.keyClick(window.workspace.new_button, Qt.Key.Key_N, Qt.KeyboardModifier.ControlModifier)
     QTest.mouseClick(window.workspace.new_button, Qt.MouseButton.LeftButton)
     assert calls == ["dialog", "dialog"]
+
+
+def test_lyrics_zoom_only_changes_the_preview(window):
+    window.workspace.adopt_prepared(preparation())
+    window.editor.seek(0.42)
+    preview = window.editor.preview
+    toggle = window.workspace.large_lyrics
+    assert toggle.isChecked() and not toggle.isHidden()
+    before = write_ass(window.editor.current_document())
+    dirty = window.workspace.is_dirty
+    settings = window.make.get_settings()
+    large = preview.grab().toImage()
+    assert preview.highlight_fractions(0) == pytest.approx([0.42])
+    toggle.click()
+    assert preview.grab().toImage() != large
+    assert preview.highlight_fractions(0) == pytest.approx([0.42])
+    assert write_ass(window.editor.current_document()) == before
+    assert window.workspace.is_dirty == dirty
+    assert window.make.get_settings() == settings
+
+
+def test_drop_releases_files_before_opening_a_cancellable_draft(window, qt_app, tmp_path, monkeypatch):
+    song = audio_file(tmp_path / "Summer.wav")
+    lyrics = tmp_path / "custom.lrc"
+    lyrics.touch()
+    calls = []
+
+    def cancel(dialog):
+        calls.append((dialog.audio_picker.value(), dialog.lyrics_picker.value()))
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(ProjectDialog, "exec", cancel)
+    panel = window.workspace.quick_start
+    data = QMimeData()
+    data.setUrls([QUrl.fromLocalFile(str(path)) for path in (lyrics, song)])
+    args = (Qt.DropAction.CopyAction, data, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    enter = QDragEnterEvent(QPoint(5, 5), *args)
+    drop = QDropEvent(QPoint(5, 5), *args)
+    panel.dragEnterEvent(enter)
+    assert enter.isAccepted() and panel.property("dragging")
+    panel.dropEvent(drop)
+    assert drop.isAccepted() and not panel.property("dragging")
+    assert not calls
+    qt_app.processEvents()
+    assert calls == [(str(song), str(lyrics))]
+    assert not window.workspace.has_project and not window.runner.jobs
+
+
+def test_quick_local_import_saves_matching_lyrics_from_first_page(window, tmp_path, monkeypatch):
+    song = audio_file(tmp_path / "Summer.wav")
+    song.with_suffix(".lrc").write_text("[00:01]Old", encoding="utf8")
+    song.with_suffix(".yrc").write_text("[100,500](100,500,0)Hello", encoding="utf8")
+    original = tmp_path / "outputs" / "Summer"
+    original.mkdir(parents=True)
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(song)], ""))
+    monkeypatch.setattr("karaoke_forge.web._materialize_auto_pronunciation", lambda *a, **k: 0)
+
+    def confirm(dialog):
+        assert dialog.stack.currentIndex() == 0
+        assert not dialog.save_button.isHidden()
+        assert dialog.lyrics_picker.value() == str(song.with_suffix(".yrc"))
+        assert dialog.name_edit.text() == "Summer"
+        assert not Path(dialog.project_directory()).exists()
+        dialog.save_button.click()
+        return dialog.result()
+
+    monkeypatch.setattr(ProjectDialog, "exec", confirm)
+    window.workspace.quick_start.choose.click()
+    assert len(window.runner.jobs) == 1
+    window.runner.finish()
+    destination = original.with_name("Summer-2")
+    assert window.workspace.project_directory == str(destination)
+    assert not list(original.iterdir())
+    stored = read_workspace_lyrics(load_workspace_project(destination / PROJECT_FILENAME))
+    assert stored.lines[0].text == "Hello"
+    assert stored.lines[0].tokens[0].start == .1
+    assert window.editor.current_document().lines == stored.lines
+
+
+def test_quick_link_waits_for_rights_then_uses_official_title(window, tmp_path, monkeypatch):
+    url = "https://music.163.com/song?id=42"
+    calls = []
+
+    def download(link, *args, **kwargs):
+        calls.append(link)
+        return NeteaseTrack(
+            "42", "Online Song", ("Singer",), url, audio_file(tmp_path / "downloaded.wav"),
+            word_lyrics="[100,400](100,400,0)Hello",
+        )
+
+    monkeypatch.setattr("karaoke_forge.web.download_netease_track", download)
+    monkeypatch.setattr("karaoke_forge.web._materialize_auto_pronunciation", lambda *a, **k: 0)
+
+    def confirm(dialog):
+        assert dialog.source.currentData() == "netease"
+        assert dialog.audio_mode.currentData() == "online"
+        assert dialog.link_edit.text() == url and not dialog.rights.isChecked()
+        dialog.save_button.click()
+        assert dialog.error.text() and "使用权" in dialog.error.text()
+        assert not calls and not window.runner.jobs
+        dialog.rights.setChecked(True)
+        dialog.save_button.click()
+        return dialog.result()
+
+    monkeypatch.setattr(ProjectDialog, "exec", confirm)
+    quick = window.workspace.quick_start
+    quick.link.setText(url)
+    quick.link.returnPressed.emit()
+    assert not calls and len(window.runner.jobs) == 1
+    window.runner.finish()
+    assert calls == [url]
+    saved = load_workspace_project(Path(window.workspace.project_directory) / PROJECT_FILENAME)
+    assert saved.name == window.make.get_settings()["output_name"] == "Online Song"
+    assert saved.audio.is_file()
+    assert window.editor.current_document().lines[0].text == "Hello"
+
+
+def test_quick_import_routes_exact_hosts_and_rejects_ambiguous_files(tmp_path):
+    assert ProjectInputs.from_link("分享 https://c6.y.qq.com/demo").source == "qqmusic"
+    assert ProjectInputs.from_link("https://utaten.com/lyric/1").source == "utaten"
+    with pytest.raises(ValueError):
+        ProjectInputs.from_link("https://music.163.com.other.example/song?id=42")
+    paths = []
+    for name in ("art.png", "words.lrc", "movie.mp4", "song.wav", "other.wav"):
+        path = tmp_path / name
+        path.touch()
+        paths.append(str(path))
+    selected = ProjectInputs.from_files(paths[:4])
+    assert (selected.cover, selected.lyrics, selected.video, selected.song) == tuple(paths[:4])
+    assert ProjectInputs.from_files(paths[:3]).song == paths[2]
+    with pytest.raises(ValueError, match="一个音频"):
+        ProjectInputs.from_files(paths)
 
 
 def test_space_routes_to_output_player_and_keeps_text_input(window, qt_app, monkeypatch):

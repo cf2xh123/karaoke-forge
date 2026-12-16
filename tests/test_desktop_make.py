@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -705,6 +706,32 @@ def test_staged_snapshot_does_not_restore_media_explicitly_removed_from_project(
     )
     assert audio is video is cover is None
     assert fonts == ()
+
+
+def test_audio_only_render_gets_a_private_cover_without_changing_the_project(page, monkeypatch):
+    widget, runner = page
+    widget.controls["audio_file"].set_value("song.wav")
+    widget.stage_editor_document(document())
+    covers = []
+
+    def render(**arguments):
+        covers.append(arguments["cover_file"])
+        return UiJobResult("Rendered", None, [], "", None)
+
+    monkeypatch.setattr("karaoke_forge.desktop.make_page.run_make_job", render)
+    widget.render_video()
+    runner.finish()
+    assert Path(covers[0]).read_bytes().startswith(b"\x89PNG")
+    assert not widget.controls["cover_file"].value()
+    widget.controls["video_file"].set_value("movie.mp4")
+    widget.render_video()
+    runner.finish()
+    assert covers[1] is None
+    widget.controls["video_file"].set_value("")
+    widget.controls["cover_file"].set_value("chosen.jpg")
+    widget.render_video()
+    runner.finish()
+    assert covers[2] == "chosen.jpg"
 
 
 def test_each_render_uses_its_own_editor_snapshot(page, monkeypatch):

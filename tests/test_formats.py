@@ -1,11 +1,13 @@
 import re
 from itertools import pairwise
 
+from karaoke_forge.alignment_quality import review_reasons
 from karaoke_forge.ass import AssStyle, write_ass
 from karaoke_forge.formats import (
     attach_lrc_translation,
     attach_reference_translation,
     parse_ass,
+    parse_json,
     parse_lrc,
     parse_srt,
     parse_yrc,
@@ -14,6 +16,7 @@ from karaoke_forge.formats import (
     write_srt,
 )
 from karaoke_forge.models import KaraokeToken, LyricLine, LyricsDocument, PronunciationSpan
+from karaoke_forge.pipeline import should_refine_timing
 from karaoke_forge.timecode import parse_clock
 
 
@@ -87,6 +90,35 @@ def test_plain_lrc_gets_evenly_distributed_karaoke_tokens() -> None:
     assert document.lines[0].tokens[0].start == 1.0
     assert document.lines[0].tokens[-1].end == document.lines[0].end
     assert r"{\kf" in write_ass(document)
+
+
+def test_enhanced_lyric_stops_at_explicit_end_and_moves_with_repeated_chorus() -> None:
+    source = (
+        "[00:03.00][01:03.00]<00:03.250>今<00:03.500><00:04.000>天<00:04.750>\n"
+        "[00:06.00]\n"
+    )
+    document = parse_lrc(source)
+    assert document.metadata["word_timing"] == "source"
+    assert [(line.start, line.end) for line in document.lines if line.text] == [
+        (3, 4.75), (63, 64.75)
+    ]
+    assert [(t.start, t.end) for t in document.lines[-1].tokens] == [(63.25, 63.5), (64, 64.75)]
+    assert parse_lrc(write_lrc(document, enhanced=True)).lines == document.lines
+
+
+def test_mixed_lrc_protects_explicit_words_and_marks_only_estimated_rows() -> None:
+    document = parse_lrc(
+        "[00:05.00]三四\n"
+        "[00:01.00]<00:01.00>一<00:01.40>二<00:04.00>\n"
+        "[00:04.00]\n"
+    )
+    for source in (document, parse_json(write_json(document))):
+        assert source.metadata["word_timing"] == "mixed"
+        assert not should_refine_timing(source, "auto")
+        assert should_refine_timing(source, "force")
+        assert [token.start for token in source.lines[0].tokens] == [1, 1.4]
+        assert set(review_reasons(source)) == {3}
+        assert [token.start for token in source.lines[2].tokens] == [5, 7]
 
 
 def test_srt_round_trip() -> None:
@@ -206,6 +238,45 @@ def test_translation_uses_top_center_split_ktv_layout() -> None:
     assert '"translation": "你好，世界"' in write_json(document)
     assert '"pronunciation": "ハロー　ワールド"' in write_json(document)
     assert "你好，世界\nHello world" in write_srt(document)
+
+
+def test_trimming_silence_in_line_timed_lrc_keeps_refined_word_clock() -> None:
+    document = parse_lrc("[00:01.00]今天\n[00:20.00]明天")
+    document.lines[0].tokens = [KaraokeToken("今", 1.5, 2), KaraokeToken("天", 3, 4)]
+    output = write_ass(document, AssStyle(show_pronunciation=False))
+    assert "Dialogue: 1,0:00:01.00,0:00:04.00,Karaoke," in output
+    assert r"{\k50}{\kf50}今{\k100}{\kf100}天" in output
+    first = parse_ass(output).lines[0]
+    assert [(t.start, t.end) for t in first.tokens] == [(1.5, 2), (3, 4)]
+
+
+def test_long_word_timed_line_before_next_verse_does_not_trigger_a_false_break() -> None:
+    source = parse_yrc("[0,12000](0,500,0)一(11000,1000,0)二\n[12000,1000](12000,1000,0)三")
+    output = write_ass(source, AssStyle(show_pronunciation=False))
+    assert "Dialogue: 5," not in output
+    first = parse_ass(output).lines[0]
+    assert first.end == 12
+    assert [(t.start, t.end) for t in first.tokens] == [(0, .5), (11, 12)]
+
+
+def test_ass_estimates_long_break_only_when_words_are_synthetic() -> None:
+    source = parse_lrc("[00:00.00]一二\n[00:12.00]三")
+    style = AssStyle(show_pronunciation=False)
+    assert parse_ass(write_ass(source, style)).lines[0].end == 3
+    # Even evenly spaced manual/source words may represent a real long note.
+    for timing in ("manual", "source"):
+        source.metadata["word_timing"] = timing
+        saved = parse_json(write_json(source))
+        assert parse_ass(write_ass(saved, style)).lines[0].end == 11.98
+
+
+def test_unmarked_old_project_preserves_nonuniform_sung_timings() -> None:
+    source = parse_lrc("[00:00.00]一二\n[00:12.00]三")
+    source.metadata.clear()
+    source.lines[0].tokens = [KaraokeToken("一", 1, 2), KaraokeToken("二", 10, 11.98)]
+    saved = parse_json(write_json(source))
+    restored = parse_ass(write_ass(saved, AssStyle(show_pronunciation=False)))
+    assert [t.start for t in restored.lines[0].tokens] == [1, 10]
 
 
 def test_long_instrumental_break_clears_lyrics_and_cues_the_next_line() -> None:

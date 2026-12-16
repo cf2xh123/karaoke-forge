@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetricsF,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -29,8 +30,9 @@ from PySide6.QtWidgets import QApplication, QScrollBar, QWidget
 from ..ass import (
     AssStyle,
     _countdown_position,
-    _estimated_display_end,
+    _display_timing,
     _inactive_display_windows,
+    _karaoke_scale,
     _karaoke_upper_margin,
     _line_pronunciation,
     _pronunciation_clearance,
@@ -254,8 +256,8 @@ class _ScrollableTimeline(QWidget):
 
     def _paint_base(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#f5f8fb"))
-        painter.fillRect(QRectF(0, 0, self.width(), self.TOP - 5), QColor("#edf2f7"))
+        painter.fillRect(self.rect(), QColor("#f6faf9"))
+        painter.fillRect(QRectF(0, 0, self.width(), self.TOP - 5), QColor("#eaf2f0"))
         minimum_step = 70 / self.pixels_per_second
         scale = 10 ** math.floor(math.log10(max(minimum_step, 0.01)))
         step = next(
@@ -270,9 +272,9 @@ class _ScrollableTimeline(QWidget):
         tick = first
         while tick <= last + step / 2:
             x = self.time_to_x(tick)
-            painter.setPen(QColor("#dce4ee"))
+            painter.setPen(QColor("#dce9e7"))
             painter.drawLine(QPointF(x, self.TOP - 8), QPointF(x, self.height() - 17))
-            painter.setPen(QColor("#66758a"))
+            painter.setPen(QColor("#56716e"))
             painter.drawText(QRectF(x + 4, 6, 85, 20), _clock(tick))
             tick += step
 
@@ -353,7 +355,7 @@ class TimelineWidget(_ScrollableTimeline):
             if not rect.intersects(QRectF(self.rect())):
                 continue
             selected = index == self._selected
-            color = "#0b6671" if selected else "#41778d"
+            color = "#087967" if selected else "#416d71"
             painter.setBrush(QColor(color))
             painter.setPen(QPen(QColor("#eba23a" if selected else "#34677d"), 2 if selected else 1))
             painter.drawRoundedRect(rect, 5, 5)
@@ -540,21 +542,26 @@ class TokenTimelineWidget(_ScrollableTimeline):
                 continue
             active = token["start"] <= self._position < token["end"]
             selected = index == self._selected
-            painter.setBrush(QColor("#126c77" if active else "#325b77"))
-            painter.setPen(QPen(QColor("#edac43" if selected else "#7796ad"), 2 if selected else 1))
+            painter.setBrush(QColor("#087967" if active else "#29555b"))
+            painter.setPen(QPen(QColor("#ffb762" if selected else "#628989"), 2 if selected else 1))
             painter.drawRoundedRect(rect.adjusted(1, 0, -1, 0), 5, 5)
             painter.save()
             painter.setClipRect(rect.adjusted(4, 3, -4, -3))
             painter.setPen(QColor("#ffffff"))
+            # Never show a cropped decimal time. The selection label always
+            # carries the full range, even when a fast syllable is very narrow.
+            width = max(0, int(rect.width()) - 10)
+            onset = f"{token['start']:.2f}"
+            interval = f"{onset}–{token['end']:.2f}"
+            metrics = painter.fontMetrics()
+            clock = next((s for s in (interval, onset) if metrics.horizontalAdvance(s) <= width), "")
+            label = metrics.elidedText(token["text"].strip(), Qt.TextElideMode.ElideRight, width)
             painter.drawText(
-                rect.adjusted(4, 6, -4, -26), Qt.AlignmentFlag.AlignCenter, token["text"]
+                rect.adjusted(4, 6, -4, -26 if clock else -6), Qt.AlignmentFlag.AlignCenter, label
             )
-            painter.setPen(QColor("#d0e6ed"))
-            painter.drawText(
-                rect.adjusted(4, 32, -4, -3),
-                Qt.AlignmentFlag.AlignCenter,
-                f"{token['start']:.2f}–{token['end']:.2f}",
-            )
+            if clock:
+                painter.setPen(QColor("#d3ebe8"))
+                painter.drawText(rect.adjusted(4, 32, -4, -3), Qt.AlignmentFlag.AlignCenter, clock)
             painter.restore()
             if selected:
                 painter.setPen(QPen(QColor("#ffe1a4"), 2))
@@ -735,6 +742,7 @@ class LyricPreviewWidget(QWidget):
         self._position = 0.0
         self._style: dict[str, Any] = {}
         self._ass_style = AssStyle()
+        self._large_lyrics = False
         self._background = QPixmap()
         self._manual_selection = True
         self._indices: list[int] = []
@@ -806,21 +814,7 @@ class LyricPreviewWidget(QWidget):
         lines = [self._document.lines[index] for index in timed_indices]
         gap = max(1.0, float(style.countdown_gap_threshold))
         lead_in = max(0.5, float(style.countdown_lead_in))
-        ends = [
-            _estimated_display_end(line, lines[index + 1] if index + 1 < len(lines) else None, gap)
-            for index, line in enumerate(lines)
-        ]
-        for index, line in enumerate(lines):
-            if index + 2 < len(lines):
-                ends[index] = max(
-                    float(line.start), min(ends[index], float(lines[index + 2].start))
-                )
-        breaks = {}
-        preceding_end = 0.0
-        for index, line in enumerate(lines):
-            if float(line.start) - preceding_end >= gap:
-                breaks[index] = (preceding_end, float(line.start))
-            preceding_end = max(preceding_end, ends[index])
+        ends, breaks = _display_timing(lines, gap, self._document.metadata.get("word_timing"))
         self._render_ends = dict(zip(timed_indices, ends))
         self._waiting = (
             {
@@ -870,6 +864,11 @@ class LyricPreviewWidget(QWidget):
         self._background = QPixmap(str(path)) if path else QPixmap()
         self.update()
 
+    def set_large_lyrics(self, enabled: bool) -> None:
+        """Enlarge the active lyric for listening without changing the video style."""
+        self._large_lyrics = enabled
+        self.update()
+
     def preview_rect(self) -> QRectF:
         """Return the letterboxed video viewport, keeping all ASS coordinates proportional."""
         width, height = self._ass_style.resolution
@@ -916,15 +915,10 @@ class LyricPreviewWidget(QWidget):
         return None
 
     def _sung_position(self, index: int) -> float:
-        # ASS compresses token timing only when trimming an estimated instrumental gap
-        # or when the next line on the same row must replace an overlapping lyric.
         line = self._document.lines[index]
-        end = self._render_ends.get(index, line.end)
-        if line.is_timed and end is not None and end < float(line.end) - 0.01:
-            scale = max(0.01, end - float(line.start)) / max(
-                0.01, float(line.end) - float(line.start)
-            )
-            return float(line.start) + (self._position - float(line.start)) / scale
+        if line.start is not None and index in self._render_ends:
+            scale = _karaoke_scale(line, self._render_ends[index])
+            return line.start + (self._position - line.start) / scale
         return self._position
 
     def highlight_fractions(self, line_index: int | None = None) -> list[float]:
@@ -990,7 +984,9 @@ class LyricPreviewWidget(QWidget):
             )
         painter.fillPath(path, color)
 
-    def _draw_line(self, painter: QPainter, index: int, row: int) -> None:
+    def _draw_line(
+        self, painter: QPainter, index: int, row: int, *, center_y: float | None = None,
+    ) -> None:
         line = self._document.lines[index]
         style = self._ass_style
         width, height = style.resolution
@@ -1007,6 +1003,13 @@ class LyricPreviewWidget(QWidget):
         )
         margin = _karaoke_upper_margin(style) if row == 0 else style.margin_v
         baseline = height - margin - metrics.descent()
+        if center_y is not None:
+            # Enlarge the same glyphs, readings and per-character sweep as the
+            # layout preview. Keep long lines within the visible width.
+            zoom = min(width * .88 / max(1, positions[-1]), height * .115 / font.pixelSize())
+            painter.translate(width / 2, height * center_y)
+            painter.scale(zoom, zoom)
+            painter.translate(-x - positions[-1] / 2, -baseline + metrics.ascent() * .4)
         fractions = self._character_progress(line, index)
         waiting = self._color("text_color", "#ffffff")
         sung = self._color("highlight_color", "#ffd54a")
@@ -1048,7 +1051,7 @@ class LyricPreviewWidget(QWidget):
             )
             timing = _pronunciation_source_timing(unit, line)
             progress = (
-                _progress(*timing, self._position)
+                _progress(*timing, self._sung_position(index))
                 if timing
                 else sum(fractions[start:end]) / (end - start)
             )
@@ -1156,14 +1159,23 @@ class LyricPreviewWidget(QWidget):
     def paintEvent(self, event: Any) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#0c1522"))
+        plain_stage = self._large_lyrics and self._background.isNull()
+        if plain_stage:
+            gradient = QLinearGradient(0, 0, self.width(), self.height())
+            gradient.setColorAt(0, QColor("#145556"))
+            gradient.setColorAt(.56, QColor("#15363f"))
+            gradient.setColorAt(1, QColor("#14263b"))
+            painter.fillRect(self.rect(), gradient)
+        else:
+            painter.fillRect(self.rect(), QColor("#0c1522"))
         viewport = self.preview_rect()
         width, height = self._ass_style.resolution
         painter.save()
         painter.setClipRect(viewport)
         painter.translate(viewport.topLeft())
         painter.scale(viewport.width() / width, viewport.height() / height)
-        painter.fillRect(QRectF(0, 0, width, height), QColor("#142438"))
+        if not plain_stage:
+            painter.fillRect(QRectF(0, 0, width, height), QColor("#142438"))
         if not self._background.isNull():
             scale = max(width / self._background.width(), height / self._background.height())
             target = QRectF(
@@ -1174,8 +1186,14 @@ class LyricPreviewWidget(QWidget):
             )
             painter.drawPixmap(target, self._background, QRectF(self._background.rect()))
             painter.fillRect(QRectF(0, 0, width, height), QColor(0, 0, 0, 100))
-        for row, index in self.preview_rows():
-            self._draw_line(painter, index, row)
+        rows = self.preview_rows()
+        for position, (row, index) in enumerate(rows):
+            center = None
+            if self._large_lyrics:
+                center = .54 if len(rows) == 1 else .39 + position * .36
+            painter.save()
+            self._draw_line(painter, index, row, center_y=center)
+            painter.restore()
         self._draw_translation(painter)
         self._draw_countdown(painter)
         painter.restore()

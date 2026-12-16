@@ -7,6 +7,7 @@ from karaoke_forge.editor import (
     LINE_STATUS_DELETED,
     LINE_STATUS_HIDDEN,
     LINE_STATUS_VISIBLE,
+    align_editor_to_playhead,
     apply_editor_rows,
     apply_pronunciation_rows,
     apply_token_timing,
@@ -21,7 +22,7 @@ from karaoke_forge.editor import (
     token_timing_to_json,
 )
 from karaoke_forge.formats import parse_lrc, parse_yrc, write_json, write_lrc, write_srt
-from karaoke_forge.models import LyricLine, LyricsDocument
+from karaoke_forge.models import KaraokeToken, LyricLine, LyricsDocument
 
 
 def test_editor_hides_and_deletes_complete_lyric_rows() -> None:
@@ -268,6 +269,69 @@ def test_global_shift_moves_line_and_token_times_by_the_same_offset() -> None:
     assert shifted.lines[1].start == 0.0
     assert shifted.lines[1].tokens[0].start == 0.0
     assert shifted.lines[1].end - shifted.lines[1].start == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("scope", "starts"),
+    [
+        ("line", [1.0, 4.5, 8.0, 9.0]),
+        ("following", [1.0, 4.5, 8.5, 9.5]),
+        ("song", [1.5, 4.5, 8.5, 9.5]),
+    ],
+)
+def test_playhead_alignment_keeps_word_spacing_and_padding(scope, starts) -> None:
+    document = LyricsDocument(
+        lines=[
+            LyricLine("One", 1, 2),
+            LyricLine("…你我", 4, 7, [
+                KaraokeToken("…", 4.1, 4.2),
+                KaraokeToken("你", 4.3, 5, .85),
+                KaraokeToken("我", 5.5, 6.8, .91),
+            ]),
+            LyricLine("", 8, 8.5),
+            LyricLine("Hidden", 9, 10, hidden=True),
+        ],
+        metadata={"alignment_review_lines": "2"},
+    )
+    assert align_editor_to_playhead(document, 2, 4.8, scope=scope) == pytest.approx(.5)
+    assert [line.start for line in document.lines] == pytest.approx(starts)
+    assert document.lines[1].end == pytest.approx(7.5)
+    assert [token.start for token in document.lines[1].tokens] == pytest.approx([4.6, 4.8, 6.0])
+    assert [token.end for token in document.lines[1].tokens] == pytest.approx([4.7, 5.5, 7.3])
+    assert [token.confidence for token in document.lines[1].tokens] == [None, .85, .91]
+    assert not document.lines[0].tokens and document.lines[-1].hidden
+    assert document.metadata == {"word_timing": "manual", "alignment_review_lines": "2"}
+
+
+@pytest.mark.parametrize(
+    ("scope", "seconds", "message"),
+    [
+        ("song", 2.5, "早于 0 秒"),
+        ("following", 3.0, "前面的歌词"),
+        ("line", 6.0, "后面的歌词"),
+        ("line", float("nan"), "无效"),
+    ],
+)
+def test_playhead_alignment_rejects_unsafe_moves_atomically(scope, seconds, message) -> None:
+    document = parse_yrc(
+        "[1000,2000](1000,2000,0)A\n"
+        "[4000,2000](4200,1000,0)B\n"
+        "[7000,1000](7000,1000,0)C\n"
+    )
+    before = write_json(document)
+    with pytest.raises(ValueError, match=message):
+        align_editor_to_playhead(document, 2, seconds, scope=scope)
+    assert write_json(document) == before
+
+
+def test_playhead_alignment_handles_line_only_timing_without_partial_moves() -> None:
+    document = LyricsDocument([LyricLine("One", 1, 2), LyricLine("Two")])
+    with pytest.raises(ValueError, match="缺少时间"):
+        align_editor_to_playhead(document, 1, .5, scope="song")
+    assert align_editor_to_playhead(document, 1, 1) == 0
+    assert not document.metadata
+    assert align_editor_to_playhead(document, 1, .5) == -.5
+    assert document.lines == [LyricLine("One", .5, 1.5), LyricLine("Two")]
 
 
 def test_global_timeline_renders_all_playable_lines_and_selected_line() -> None:

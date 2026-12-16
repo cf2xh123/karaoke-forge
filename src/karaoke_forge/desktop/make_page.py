@@ -66,6 +66,7 @@ from ..web import (
     run_make_job,
 )
 from .common import PathPicker
+from .icons import write_default_cover
 from .timeline import LyricPreviewWidget
 
 _PREPARE_FIELDS = set(inspect.signature(prepare_make_editor_job).parameters) - {"progress_callback"}
@@ -852,6 +853,9 @@ class MakePage(QWidget):
 
     def restore_workspace(self, workspace: WorkspaceProject, *, configured: bool = False) -> None:
         settings = self._validated_settings(workspace.settings)
+        awaiting_title = configured and not settings.get("output_name") and any(
+            settings.get(key) for key in ("netease_link", "qqmusic_link", "utaten_link")
+        )
         preserve_source = configured or bool(
             settings.get("preserve_lyrics_source") or settings.get("pending_lyrics_source")
         )
@@ -878,7 +882,7 @@ class MakePage(QWidget):
                     "lyrics_file": source_lyrics if preserve_source else workspace.lyrics_project,
                     "cover_file": workspace.cover,
                     "font_files": workspace.font_files,
-                    "output_name": workspace.name,
+                    "output_name": "" if awaiting_title else workspace.name,
                     "pasted_lyrics": settings.get("pasted_lyrics", "") if preserve_source else "",
                 }
             )
@@ -1123,6 +1127,11 @@ class MakePage(QWidget):
         directory = self._temporary.name
 
         def task(log):
+            if arguments.get("audio_file") and not any(
+                arguments.get(key) for key in ("video_file", "cover_file", "netease_link", "qqmusic_link")
+            ):
+                log("歌曲未配置画面，使用内置封面生成动态背景。")
+                arguments["cover_file"] = str(write_default_cover(directory))
             result = run_make_job(
                 **_native_job_arguments(arguments, directory), progress_callback=log
             )

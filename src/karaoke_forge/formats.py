@@ -6,6 +6,7 @@ import re
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from .alignment_quality import store_review_reasons
 from .models import KaraokeToken, LyricLine, LyricsDocument, PronunciationSpan
 from .text import alignment_key, split_display_units, strip_section_label
 from .timecode import lrc_clock, parse_clock, parse_lrc_clock, srt_clock, vtt_clock
@@ -51,6 +52,17 @@ def read_lyrics(path: str | Path, format_name: str | None = None) -> LyricsDocum
     raise LyricsFormatError(f"Unsupported lyrics format: {fmt}")
 
 
+def pasted_lyrics_format(text: str) -> str:
+    """Recognize line-leading clock tags without treating [Verse] as timing."""
+    for raw in text.splitlines():
+        line = raw.lstrip("\ufeff \t")
+        if _LRC_LINE_TIME.match(line):
+            return "lrc"
+        if _YRC_LINE.match(line) and _YRC_WORD.search(line):
+            return "yrc"
+    return "txt"
+
+
 def parse_plain(text: str) -> LyricsDocument:
     lines: list[LyricLine] = []
     for raw in text.splitlines():
@@ -66,8 +78,6 @@ def parse_plain(text: str) -> LyricsDocument:
 def parse_lrc(text: str) -> LyricsDocument:
     metadata: dict[str, str] = {}
     parsed: list[LyricLine] = []
-    timestamp_lines = 0
-    word_timed_lines = 0
 
     for raw in text.splitlines():
         raw = raw.strip()
@@ -86,13 +96,12 @@ def parse_lrc(text: str) -> LyricsDocument:
             continue
 
         content = raw[timestamps[-1].end() :]
+        first_start = parse_lrc_clock(timestamps[0].group(1))
         for stamp in timestamps:
             start = parse_lrc_clock(stamp.group(1))
-            tokens, clean_text = _parse_elrc_content(content)
-            timestamp_lines += 1
-            if tokens:
-                word_timed_lines += 1
-            parsed.append(LyricLine(text=clean_text, start=start, tokens=tokens))
+            # A repeated chorus can share a single set of absolute word tags.
+            tokens, clean_text, end = _parse_elrc_content(content, start - first_start)
+            parsed.append(LyricLine(text=clean_text, start=start, end=end, tokens=tokens))
 
     if not parsed:
         raise LyricsFormatError("No lyric lines were found in the LRC file.")
@@ -100,37 +109,50 @@ def parse_lrc(text: str) -> LyricsDocument:
     parsed.sort(key=lambda line: line.start if line.start is not None else float("inf"))
     _fill_line_ends(parsed)
     for line in parsed:
-        _finish_token_ends(line)
+        if line.tokens and line.end is not None:
+            last = line.tokens[-1]
+            last.end = max(last.start + 0.01, line.end)
+    document = LyricsDocument(lines=parsed, metadata=metadata, source_format="lrc")
+    has_word_tags = any(line.tokens and line.text for line in parsed)
+    metadata.setdefault("word_timing", "source" if has_word_tags else "synthetic")
+    if has_word_tags:
+        # A single ordinary LRC row must not authorize wholesale retiming of
+        # enhanced lyrics. Identify estimated rows before filling in the words.
+        estimates = {
+            index: ["只有整句时间，逐字时间已均分，请试听核对"]
+            for index, line in enumerate(parsed, 1)
+            if line.is_timed and not line.tokens and alignment_key(line.text)
+        }
+        if estimates:
+            metadata["word_timing"] = "mixed"
+            store_review_reasons(document, estimates)
     _hydrate_missing_tokens(parsed)
-    metadata.setdefault(
-        "word_timing",
-        "source" if timestamp_lines and word_timed_lines == timestamp_lines else "synthetic",
-    )
-    return LyricsDocument(lines=parsed, metadata=metadata, source_format="lrc")
+    return document
 
 
-def _parse_elrc_content(content: str) -> tuple[list[KaraokeToken], str]:
+def _parse_elrc_content(
+    content: str, shift: float
+) -> tuple[list[KaraokeToken], str, float | None]:
     matches = list(_ELRC_WORD_TIME.finditer(content))
     if not matches:
-        return [], content.strip()
+        return [], content.strip(), None
 
     tokens: list[KaraokeToken] = []
-    visible_parts: list[str] = []
     prefix = content[: matches[0].start()]
-    if prefix:
-        visible_parts.append(prefix)
-
+    starts = [parse_lrc_clock(match.group(1)) + shift for match in matches]
+    explicit_end = None
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
         token_text = content[match.end() : end]
-        if index == 0 and prefix:
+        if index == 0:
             token_text = prefix + token_text
-            visible_parts.clear()
-        visible_parts.append(token_text)
         if token_text:
-            start = parse_lrc_clock(match.group(1))
-            tokens.append(KaraokeToken(text=token_text, start=start, end=start + 0.1))
-    return tokens, "".join(visible_parts).strip()
+            start = starts[index]
+            stop = starts[index + 1] if index + 1 < len(matches) else start + 0.1
+            tokens.append(KaraokeToken(token_text, start, stop))
+        elif index == len(matches) - 1 and tokens and starts[index] > tokens[-1].start:
+            explicit_end = starts[index]
+    return tokens, "".join(token.text for token in tokens).strip(), explicit_end
 
 
 def parse_yrc(text: str) -> LyricsDocument:
@@ -508,15 +530,6 @@ def _fill_line_ends(lines: list[LyricLine]) -> None:
             )
 
 
-def _finish_token_ends(line: LyricLine) -> None:
-    if not line.tokens:
-        return
-    line_end = line.end if line.end is not None else line.tokens[-1].start + 0.5
-    for index, token in enumerate(line.tokens):
-        end = line.tokens[index + 1].start if index + 1 < len(line.tokens) else line_end
-        token.end = max(token.start + 0.01, end)
-
-
 def _hydrate_missing_tokens(lines: list[LyricLine]) -> None:
     for line in lines:
         if line.tokens or line.start is None or line.end is None:
@@ -546,7 +559,12 @@ def write_lrc(document: LyricsDocument, enhanced: bool = False) -> str:
         assert line.start is not None
         line_tag = f"[{lrc_clock(line.start, 2)}]"
         if enhanced and line.tokens:
-            content = "".join(f"<{lrc_clock(token.start, 3)}>{token.text}" for token in line.tokens)
+            parts = []
+            for index, token in enumerate(line.tokens):
+                parts.append(f"<{lrc_clock(token.start, 3)}>{token.text}")
+                if index + 1 == len(line.tokens) or token.end < line.tokens[index + 1].start - .001:
+                    parts.append(f"<{lrc_clock(token.end, 3)}>")
+            content = "".join(parts)
         else:
             content = line.text
         output.append(f"{line_tag}{content}")

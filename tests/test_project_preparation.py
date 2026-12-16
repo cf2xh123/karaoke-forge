@@ -80,3 +80,19 @@ def test_empty_recognition_reports_failure_without_empty_success_project(tmp_pat
     assert result.project is None
     assert "未识别到可用" in result.log
     assert not (Path(result.output_dir) / "karaoke-forge-project.json").exists()
+
+
+@pytest.mark.parametrize("text", [
+    "[ar:Test]\n[00:02.00]<00:02.100>你<00:02.500>好<00:03.000>",
+    "[2000,1000](2100,400,0)你(2500,500,0)好",
+])
+def test_pasted_word_timing_is_not_sent_to_asr_as_lyric_text(tmp_path, monkeypatch, text):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Pasted timestamps should be preserved")
+
+    monkeypatch.setattr("karaoke_forge.pipeline.transcribe_with_faster_whisper", unexpected)
+    result = prepare(tmp_path, monkeypatch, pasted=text)
+    assert result.project, result.log
+    line, = read_lyrics(result.project).lines
+    assert line.text == "你好"
+    assert [(token.start, token.end) for token in line.tokens] == [(2.1, 2.5), (2.5, 3.0)]

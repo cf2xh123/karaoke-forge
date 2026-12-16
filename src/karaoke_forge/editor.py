@@ -6,12 +6,13 @@ import json
 from collections.abc import Iterable, Sequence
 from difflib import SequenceMatcher
 from itertools import pairwise
+from math import isfinite
 from typing import Any
 
 from .formats import parse_json
 from .models import KaraokeToken, LyricLine, LyricsDocument, PronunciationSpan
 from .pronunciation import generate_pronunciation
-from .text import split_display_units, split_edge_whitespace
+from .text import alignment_key, split_display_units, split_edge_whitespace
 
 LINE_STATUS_VISIBLE = "显示"
 LINE_STATUS_HIDDEN = "隐藏"
@@ -500,6 +501,71 @@ def _ripple_candidate(line: LyricLine) -> bool:
 
 def _global_timeline_candidate(line: LyricLine) -> bool:
     return bool(not line.hidden and line.text.strip() and _ripple_candidate(line))
+
+
+def align_editor_to_playhead(
+    document: LyricsDocument,
+    line_number: int,
+    seconds: float,
+    *,
+    scope: str = "line",
+) -> float:
+    """Move a timed range in place, anchoring the selected line's first sung word.
+
+    Check the entire move before changing anything. Unlike a numeric nudge, a
+    clipped move would silently leave the word away from the chosen playhead.
+    """
+    index = line_number - 1
+    if not 0 <= index < len(document.lines):
+        raise ValueError("请先选择要对齐的歌词行。")
+    if scope not in {"line", "following", "song"}:
+        raise ValueError("请选择要平移的歌词范围。")
+    line = document.lines[index]
+    if not line.is_timed or not alignment_key(line.text):
+        raise ValueError("请选择有完整时间的非空歌词行。")
+    # Line-only sources display synthetic words starting at the line boundary.
+    anchor = next(
+        (token.start for token in line.tokens if alignment_key(token.text)),
+        None if line.tokens else line.start,
+    )
+    if anchor is None or not isfinite(anchor) or not isfinite(seconds) or seconds < 0:
+        raise ValueError("首词起点或播放头时间无效。")
+    offset = seconds - anchor
+    if abs(offset) <= 1e-9:
+        return 0.0
+
+    first = 0 if scope == "song" else index
+    stop = index + 1 if scope == "line" else len(document.lines)
+    moving = document.lines[first:stop]
+    if not all(row.is_timed for row in moving):
+        raise ValueError("所选范围中有歌词缺少时间，请先补全时间或缩小范围。")
+
+    # Include intentional padding, hidden cues and word times outside the line.
+    def start(row: LyricLine) -> float:
+        assert row.start is not None
+        return min([row.start, *(token.start for token in row.tokens)])
+
+    def end(row: LyricLine) -> float:
+        assert row.end is not None
+        return max([row.end, *(token.end for token in row.tokens)])
+
+    if offset < 0:
+        earliest = min(map(start, moving))
+        if earliest + offset < -1e-9:
+            raise ValueError("平移后会早于 0 秒，请将播放头后移或缩小范围。")
+        offset = max(offset, -earliest)  # Suppress negative floating-point residue at zero.
+        if any(
+            end(row) > earliest + offset + 1e-9 for row in document.lines[:first] if row.is_timed
+        ):
+            raise ValueError("平移后会与前面的歌词重叠，请将播放头后移或选择整首。")
+    elif stop < len(document.lines):
+        latest = end(line) + offset
+        if any(start(row) < latest - 1e-9 for row in document.lines[stop:] if row.is_timed):
+            raise ValueError("平移后会与后面的歌词重叠，请选择“当前句及之后”。")
+    for row in moving:
+        _shift_line_timing(row, offset)
+    document.metadata["word_timing"] = "manual"
+    return offset
 
 
 def ripple_following_line_timing(

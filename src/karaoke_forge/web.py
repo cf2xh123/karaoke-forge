@@ -54,6 +54,7 @@ from .formats import (
     parse_lrc,
     parse_plain,
     parse_yrc,
+    pasted_lyrics_format,
     read_lyrics,
     write_format,
 )
@@ -923,7 +924,8 @@ def prepare_subtitle_material_preview(
             notes.append(f"歌词暂时无法用于预览：{exc}")
     elif pasted_lyrics and pasted_lyrics.strip():
         try:
-            document = parse_plain(pasted_lyrics)
+            parser = {"lrc": parse_lrc, "yrc": parse_yrc, "txt": parse_plain}
+            document = parser[pasted_lyrics_format(pasted_lyrics)](pasted_lyrics.lstrip("\ufeff"))
         except Exception as exc:
             notes.append(f"粘贴歌词暂时无法用于预览：{exc}")
 
@@ -1107,7 +1109,7 @@ def _prepare_lyrics(
             return target
         return source
     if pasted_lyrics and pasted_lyrics.strip():
-        target = job_dir / "lyrics.txt"
+        target = job_dir / f"lyrics.{pasted_lyrics_format(pasted_lyrics)}"
         target.write_text(pasted_lyrics.strip() + "\n", encoding="utf-8")
         return target
     raise ValueError("请上传歌词文件，或在歌词框中直接粘贴歌词。")
@@ -1881,6 +1883,9 @@ def prepare_make_editor_job(
                 if timing_mode == "off":
                     timing_summary = "已保留输入歌词的原始时间轴。"
                     report("逐字时间精修已关闭")
+                elif source.metadata.get("word_timing") == "mixed":
+                    timing_summary = "已保留原逐字时间，只有行时间的部分已标记为待复核。"
+                    report(timing_summary)
                 else:
                     timing_summary = "检测到可信逐字时间，已直接用于校准。"
                     report("已有可信逐字时间，跳过重复识别")

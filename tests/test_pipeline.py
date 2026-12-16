@@ -215,6 +215,47 @@ def test_timing_refinement_policy_distinguishes_source_and_synthetic() -> None:
     assert normalize_timing_refinement("force", legacy_refine_word_timing=False) == "off"
 
 
+@pytest.mark.parametrize(
+    "forced_start,forced_end,accepted",
+    [(2.48, 2.98, False), (2.25, 2.98, False), (2.25, 2.75, True)],
+)
+def test_precise_refinement_protects_original_timing_across_both_passes(
+    tmp_path, monkeypatch, forced_start, forced_end, accepted,
+):
+    lyrics = parse_yrc("[0,500](0,500,0)序\n[1000,3000](1000,500,0)一(2000,500,0)二(3000,500,0)三")
+    lyrics.lines[0].hidden = True
+
+    def words(start, end):
+        return [
+            RecognizedWord("一", 1.0, 1.5, 0.99),
+            RecognizedWord("二", start, end, 0.99),
+            RecognizedWord("三", 3.0, 3.5, 0.99),
+        ]
+
+    def force(_audio, coarse, **_kwargs):
+        assert coarse.lines[0].tokens[1].start == 2.24
+        return ForcedAlignmentResult(
+            lines=(ForcedLineAlignment(0, tuple(words(forced_start, forced_end)), 0.99),),
+            attempted_lines=1, aligned_lines=1, skipped_lines=0,
+        )
+
+    monkeypatch.setattr("karaoke_forge.pipeline.load_faster_whisper_model", lambda **kw: object())
+    monkeypatch.setattr(
+        "karaoke_forge.pipeline.transcribe_with_faster_whisper",
+        lambda *a, **kw: TranscriptionResult(words(2.24, 2.74), "zh", 0.99),
+    )
+    monkeypatch.setattr("karaoke_forge.pipeline.force_align_lyrics_with_faster_whisper", force)
+    result = refine_audio_word_timing_with_fallback(
+        tmp_path / "song.wav", lyrics, timing_mode="force",
+        options=AlignOptions(model="profile:precise"),
+    )
+
+    assert result.report.forced_alignment_accepted_lines == int(accepted)
+    actual = result.document.lines[1].tokens[1]
+    assert (actual.start, actual.end) == ((forced_start, forced_end) if accepted else (2.24, 2.74))
+    assert lyrics.lines[1].tokens[1].start == 2.0
+
+
 def test_refinement_preserves_hidden_project_lines(tmp_path, monkeypatch) -> None:
     audio = tmp_path / "song.wav"
     audio.write_bytes(b"audio")

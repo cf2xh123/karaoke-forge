@@ -150,6 +150,39 @@ def test_workspace_mode_hides_duplicate_import_and_handoff_controls(page):
     assert not page.preview.isHidden()
 
 
+def test_compact_lyric_toolbar_keeps_drafts_and_line_actions_available(page, document):
+    page.set_workspace_mode()
+    assert page.apply_rows_button.isHidden()
+    set_cell(page.lines_table, 0, 5, "新翻译")
+    assert not page.apply_rows_button.isHidden()
+    page.apply_rows_button.click()
+    assert page.apply_rows_button.isHidden()
+    assert page.current_document().lines[0].translation == "新翻译"
+    page.undo()
+    actions = {item.text(): item for item in page.edit_line_button.menu().actions()}
+    for action, selected in (("上方插入", 0), ("下方插入", 1)):
+        actions[action].trigger()
+        assert page._selected == selected
+        assert page.lyric_count.text() == "4 句"
+        page.undo()
+    actions["隐藏 / 显示"].trigger()
+    assert page.current_document().lines[0].hidden
+    page.undo()
+    actions["删除当前句"].trigger()
+    assert page.current_document().lines == document.lines[1:]
+    page.undo()
+    assert page.lyric_count.text() == "3 句" and not page.is_dirty
+
+
+def test_short_time_labels_preserve_full_precision_in_table_and_document(page, document):
+    original = 1.23456789
+    document.lines[0].tokens[0].start = original
+    page.load_document(document)
+    assert "1.235" in page.token_selection_label.text()
+    assert page.tokens_table.item(0, 1).text() == str(original)
+    assert page.current_document() == document
+
+
 def test_load_and_read_are_lossless_and_do_not_share_mutable_state(page, document):
     assert not page.is_dirty
     assert page.current_document().to_dict() == document.to_dict()
@@ -361,6 +394,61 @@ def test_follow_toggle_and_return_button_only_move_the_view(page, monkeypatch):
     assert calls[-1] == ((4.4,), {"center": True})
     assert not page.follow_playback.isChecked()
     assert not page.is_dirty
+
+
+def test_playhead_menu_keeps_selected_lyric_and_captures_displayed_position(page, app, monkeypatch):
+    page.follow_playback.setChecked(False)
+    monkeypatch.setattr(page.player, "playbackState", lambda: QMediaPlayer.PlaybackState.PlayingState)
+    page._position_changed(4250)
+    assert page._selected == 0
+    assert page.preview._position == 4.25
+    # A queued position on pause must not change where the first word lands.
+    monkeypatch.setattr(page.player, "pause", lambda: page._position_changed(4300))
+    menu = page.align_playhead_button.menu()
+    menu.popup(QPoint(0, 0))
+    app.processEvents()
+    try:
+        assert page._display_position_ms == 4300
+        title, single, following, song = (item for item in menu.actions() if not item.isSeparator())
+        assert "4.250" in title.text()
+        assert [action.text() for action in (single, following, song)] == [
+            "仅当前句", "当前句及之后", "整首",
+        ]
+        following.trigger()
+    finally:
+        menu.close()
+    result = page.current_document()
+    assert [line.start for line in result.lines] == [4.25, 7.25, 10.25]
+    assert result.lines[0].tokens[0].start == 4.25
+    assert result.lines[0].tokens[0].confidence == .91
+    assert result.source_format == "ass" and result.metadata["custom"] == "保留元数据"
+    page.undo()
+    assert not page.is_dirty
+    page.redo()
+    assert page.current_document() == result
+    page.follow_playback.setChecked(True)
+    page._position_changed(7500)
+    assert page._selected == 1
+
+
+def test_playhead_alignment_validates_drafts_and_keeps_their_undo_step(page, document):
+    set_cell(page.tokens_table, 0, 1, "bad")
+    page._align_to_playhead(1, 1.5, "line")
+    assert page.tokens_table.item(0, 1).text() == "bad"
+    assert page._document == document and not page._history
+    set_cell(page.tokens_table, 0, 1, "1.2")
+    page._align_to_playhead(1, 4.5, "line")
+    assert "重叠" in page.status.text()
+    assert page._document == document and page._has_pending()
+    page._align_to_playhead(1, 1.5, "line")
+    assert page.current_document().lines[0].tokens[0].start == pytest.approx(1.5)
+    assert page.current_document().lines[1:] == document.lines[1:]
+    page.undo()
+    assert page.current_document().lines[0].tokens[0].start == pytest.approx(1.2)
+    page.undo()
+    assert page.current_document() == document
+    page.select_line(2)
+    assert not page.align_playhead_button.isEnabled()
 
 
 @pytest.mark.parametrize("invalid", ["bad", "nan", "inf", "-1", "4"])
@@ -982,7 +1070,10 @@ def test_common_calibration_controls_fit_without_page_scrolling(page, app, size)
     page.resize(*size)
     app.processEvents()
     assert page.size().width() == size[0] and page.size().height() == size[1]
-    for widget in (page.preview, page.play_button, page.token_timeline, page.token_adjust_step):
+    for widget in (
+        page.preview, page.play_button, page.token_timeline, page.token_adjust_step,
+        page.align_playhead_button,
+    ):
         assert widget.isVisible()
         position = widget.mapTo(page, QPoint(0, 0))
         assert position.x() >= 0 and position.y() >= 0
@@ -1037,6 +1128,7 @@ def test_complete_window_keeps_calibration_controls_clear_of_each_other(
         for widget in (
             editor.preview, editor.play_button, editor.seek_slider, editor.follow_playback,
             editor.token_timeline, editor.token_selection_label, editor.token_adjust_step,
+            editor.align_playhead_button,
         ):
             assert widget.isVisible()
             point = widget.mapTo(editor, QPoint(0, 0))

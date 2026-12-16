@@ -146,6 +146,36 @@ def test_local_audio_change_keeps_an_independent_visual(qt_app):
     dialog.deleteLater()
 
 
+def test_song_change_updates_suggestions_but_respects_manual_choices(qt_app, tmp_path):
+    chooser = ProjectDialog(default_settings={"output_root": str(tmp_path / "outputs")})
+    first, second = tmp_path / "First.wav", tmp_path / "Second.wav"
+    lyrics = first.with_suffix(".lrc")
+    for path in (first, second, lyrics):
+        path.touch()
+    chooser.audio_picker.set_value(str(first))
+    assert chooser.lyrics_picker.value() == str(lyrics)
+    assert chooser.other_sources.isHidden()
+    assert "已找到同名歌词" in chooser.source_note.text()
+    chooser.audio_picker.set_value(str(second))
+    assert not chooser.lyrics_picker.value()
+    assert chooser.name_edit.text() == "Second"
+    assert not chooser.other_sources.isHidden()
+    chooser.paste_button.click()
+    assert chooser.source.currentData() == "paste"
+    assert not chooser.pasted_lyrics.isHidden() and chooser.other_sources.isHidden()
+    chooser.source.setCurrentIndex(chooser.source.findData("local"))
+    chooser.audio_picker.set_value("")
+    assert not chooser.name_edit.text() and not chooser.project_directory()
+    chooser.lyrics_picker.set_value("alternate.lrc")
+    chooser.name_edit.setText("My song")
+    chooser.directory_picker.set_value(str(tmp_path / "custom"))
+    chooser.audio_picker.set_value(str(first))
+    assert chooser.lyrics_picker.value() == "alternate.lrc"
+    assert chooser.name_edit.text() == "My song"
+    assert chooser.project_directory() == str(tmp_path / "custom")
+    chooser.deleteLater()
+
+
 def test_new_project_requires_its_own_directory_and_uses_three_steps(qt_app, tmp_path):
     dialog = ProjectDialog(default_settings={"output_root": str(tmp_path / "renders")})
     dialog.name_edit.setText("春の歌")

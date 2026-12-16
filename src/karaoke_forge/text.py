@@ -4,13 +4,11 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-_UNIT_RE = re.compile(
-    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
-    r"|[\u3040-\u30ff\u31f0-\u31ff]"
-    r"|[\uac00-\ud7af]"
-    r"|[^\W_]+(?:['’][^\W_]+)*",
-    re.UNICODE,
-)
+# The word branch must stop at a script boundary even without a space.
+# Otherwise "Love你" is a single key while Whisper can return "Love" and "你".
+_CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af"
+_WORD = rf"[^\W_{_CJK}]+"
+_UNIT_RE = re.compile(rf"[{_CJK}]|{_WORD}(?:['’]{_WORD})*")
 
 
 @dataclass(frozen=True)

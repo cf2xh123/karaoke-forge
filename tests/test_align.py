@@ -37,6 +37,36 @@ def test_missing_words_use_the_gap_between_trusted_spans_not_their_sung_duration
     assert (tokens[2].start, tokens[2].end) == (3, 3.5)
 
 
+def test_missing_line_tail_and_head_do_not_fill_a_long_instrumental_break():
+    result, report = align_document(parse_plain("一二三\n四五六"), [
+        RecognizedWord("一二", 1, 1.6, .98),
+        RecognizedWord("五六", 21.6, 22.2, .98),
+    ])
+    first, second = result.lines
+    assert report.trusted_timing_units == 4
+    assert first.tokens[1].end == 1.6
+    assert second.tokens[1].start == 21.6
+    assert first.tokens[-1].start == 1.6
+    assert first.tokens[-1].end == pytest.approx(1.9)
+    assert second.tokens[0].start == pytest.approx(21.3)
+    assert second.tokens[0].end == pytest.approx(21.6)
+    assert first.tokens[-1].confidence is second.tokens[0].confidence is None
+    assert first.end < 3 and second.start > 21
+
+
+def test_fully_missing_line_gets_estimated_words_and_pauses_between_lines():
+    result, report = align_document(parse_plain("一二\n三四\n五六"), [
+        RecognizedWord("一", 1, 1.3, .98),
+        RecognizedWord("六", 21.3, 21.6, .98),
+    ])
+    first, middle, last = result.lines
+    assert report.unmatched_line_indexes == (1,)
+    assert first.end < 3 and last.start > 20
+    assert 10 < middle.start < 12
+    assert all(token.end - token.start == pytest.approx(.3) for token in middle.tokens)
+    assert all(token.confidence is None for token in middle.tokens)
+
+
 def test_unmatched_prefix_at_zero_remains_monotonic_with_minimal_anchor_displacement():
     result, _ = align_document(parse_plain("missing lost early target"), [
         RecognizedWord("target", 0, 0.5, 0.99),
@@ -55,6 +85,76 @@ def test_unmatched_long_asr_outlier_cannot_shift_later_trusted_words():
     ])
     assert report.trusted_timing_units == 2
     assert [(word.start, word.end) for word in result.lines[0].tokens] == [(1, 1.4), (2, 2.5)]
+
+
+@pytest.mark.parametrize("outlier_end,confidence", [(18, .99), (1.2, .01)])
+def test_exact_text_outlier_cannot_displace_the_remaining_reliable_words(outlier_end, confidence):
+    result, report = align_document(parse_plain("一二三四"), [
+        RecognizedWord("一", 1, outlier_end, confidence),
+        RecognizedWord("二", 4, 4.3, .96),
+        RecognizedWord("三", 4.5, 4.8, .95),
+        RecognizedWord("四", 4.9, 5.2, .98),
+    ])
+    tokens = result.lines[0].tokens
+    assert report.matched_units == 4
+    assert report.trusted_timing_units == 3
+    assert tokens[0].confidence is None
+    assert tokens[0].start == pytest.approx(3.7)
+    assert [(word.start, word.end) for word in tokens[1:]] == [(4, 4.3), (4.5, 4.8), (4.9, 5.2)]
+
+
+def test_rejected_neighbor_cannot_corroborate_a_marginal_timing():
+    lyrics = parse_lrc("[00:01.00]一二\n")
+    result, report = refine_timed_document(lyrics, [
+        RecognizedWord("一", 1.2, 1.5, .40),
+        RecognizedWord("二", 1.6, 1.9, .10),
+    ])
+    assert report.matched_units == 2
+    assert report.trusted_timing_units == 0
+    assert result.lines == lyrics.lines
+    assert result.metadata["audio_refined_lines"] == "0"
+
+
+def test_higher_confidence_repeat_in_next_line_cannot_steal_the_last_sung_word():
+    lyrics = parse_lrc("[00:01.00]一二三四\n[00:04.00]四五六七")
+    result, _ = refine_timed_document(lyrics, [
+        RecognizedWord("一", 1.1, 1.3, .98),
+        RecognizedWord("二", 1.7, 1.9, .96),
+        RecognizedWord("三", 2.5, 2.8, .95),
+        RecognizedWord("四", 3.5, 3.8, .85),
+        RecognizedWord("四", 4.01, 4.3, .98),
+        RecognizedWord("五六七", 4.3, 5.5, .97),
+    ])
+    assert result.metadata["audio_refined_line_indices"] == "1,2"
+    assert [token.start for token in result.lines[0].tokens] == [1.1, 1.7, 2.5, 3.5]
+    assert result.lines[1].tokens[0].start == 4.01
+    assert result.lines[0].end == lyrics.lines[0].end
+    assert lyrics.lines[0].tokens[0].start == 1
+
+
+@pytest.mark.parametrize("recognized_chorus", [0, 1])
+@pytest.mark.parametrize("offset", [-1.0, 0.0, 1.0])
+def test_partial_chorus_cannot_move_the_whole_lrc_to_a_different_repeat(recognized_chorus, offset):
+    chorus = [letter + "人" for letter in "风花雨雪秋冬"]
+    lyrics = parse_lrc("".join(
+        f"[0{repeat}:{10 + 5 * index:02}.00]{text}\n"
+        for repeat in range(2) for index, text in enumerate(chorus)
+    ))
+    starts = [60 * recognized_chorus + 10 + 5 * index + offset for index in range(len(chorus))]
+    recognized = [
+        RecognizedWord(text, start, start + .6, .98)
+        for start, text in zip(starts, chorus)
+    ]
+    result, report = refine_timed_document(lyrics, recognized)
+    assert report.timing_median_shift == offset
+    assert report.timing_anchor_lines == len(chorus)
+    assert [line.start for line in result.lines] == [line.start + offset for line in lyrics.lines]
+    for index, start in enumerate(starts, recognized_chorus * len(chorus)):
+        assert [token.start for token in result.lines[index].tokens] == pytest.approx(
+            [start, start + .3]
+        )
+    missing_offset = (1 - recognized_chorus) * len(chorus)
+    assert report.unmatched_line_indexes == tuple(range(missing_offset, missing_offset + len(chorus)))
 
 
 def test_partial_asr_chorus_keeps_each_repeat_near_its_own_source_start():
@@ -470,6 +570,16 @@ def test_sparse_trusted_matches_do_not_collapse_a_complete_detected_timeline() -
     assert aligned.lines[0].tokens[-1].start == 19.0
 
 
+def test_weak_but_contiguous_phrase_after_a_long_break_is_kept_for_review():
+    aligned, report = align_document(parse_plain("一二三四五六\n七八九"), [
+        RecognizedWord("一二三四五六", 1, 2.8, .98),
+        RecognizedWord("七八九", 40, 40.9, .2),
+    ])
+    assert report.trusted_timing_units == 6
+    assert aligned.lines[1].start == 40
+    assert all(token.confidence == .2 for token in aligned.lines[1].tokens)
+
+
 def test_low_confidence_exact_text_is_interpolated_between_representative_anchors() -> None:
     lyrics = parse_plain("alpha beta gamma")
     recognized = [
@@ -581,6 +691,29 @@ def test_forced_line_alignment_rejects_low_confidence_exact_words() -> None:
     assert refined.lines[0].tokens == []
     assert refined.metadata["forced_alignment_accepted_lines"] == "0"
     assert refined.metadata["word_timing"] == "synthetic"
+
+
+def test_low_confidence_forced_word_is_estimated_and_cannot_replace_source_yrc():
+    lyrics = parse_yrc("[1000,1200](1000,300,0)一(1500,300,0)二(1900,300,0)三\n")
+    words = [
+        RecognizedWord("一", 1, 1.3, .98),
+        RecognizedWord("二", 1.4, 1.7, .1),
+        RecognizedWord("三", 1.9, 2.2, .98),
+    ]
+    coarse = LyricsDocument(lines=[LyricLine(text="一二三", start=1, end=2.2)])
+    recovered, accepted = apply_forced_line_alignments(coarse, {0: words})
+    assert accepted == 1
+    assert recovered.lines[0].tokens[1].confidence is None
+    assert recovered.lines[0].tokens[1].start == pytest.approx(1.6)
+
+    refined, _ = refine_timed_document(lyrics, words, protect_existing_word_timing=True)
+    forced, accepted = apply_forced_line_alignments(
+        lyrics, {0: words}, protect_existing_word_timing=True,
+    )
+    assert accepted == 0
+    assert refined.metadata["audio_refined_lines"] == "0"
+    assert refined.lines == forced.lines == lyrics.lines
+    assert lyrics.lines[0].tokens[1].start == 1.5
 
 
 def test_forced_alignment_treats_overlapping_lines_as_independent_timelines() -> None:

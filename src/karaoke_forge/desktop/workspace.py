@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -40,9 +41,10 @@ from ..projects import (
 )
 from ..web import UiJobResult, _default_output_root, _safe_stem
 from .common import PathPicker
+from .icons import icon
 from .project_dialog import lyrics_source_summary
+from .quick_start import VIDEO, QuickStart
 
-_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 _LYRIC_SOURCES = ("lyrics_file", "pasted_lyrics", "netease_link", "qqmusic_link", "utaten_link")
 
 
@@ -259,27 +261,26 @@ class WorkspacePage(QWidget):
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(6)
         self.input_bar = QWidget()
-        input_layout = QVBoxLayout(self.input_bar)
-        input_layout.setContentsMargins(0, 0, 0, 0)
-        input_layout.setSpacing(4)
-        toolbar = QHBoxLayout()
-        title = QLabel("歌曲工作台")
-        title.setObjectName("pageTitle")
-        title.setStyleSheet("font-size: 18px; font-weight: 700; padding: 0;")
-        toolbar.addWidget(title)
+        self.input_bar.setObjectName("projectBar")
+        toolbar = QHBoxLayout(self.input_bar)
+        toolbar.setContentsMargins(12, 6, 10, 6)
+        summary = QVBoxLayout()
+        summary.setSpacing(1)
         self.project_name = _SummaryLabel("尚未打开工程")
+        self.project_name.setObjectName("currentSong")
         self.project_name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        toolbar.addWidget(self.project_name, 1)
-        self.save_button = self._button("保存工程", self.save_project, toolbar)
+        summary.addWidget(self.project_name)
+        self.project_summary = _SummaryLabel()
+        self.project_summary.setObjectName("setupHint")
+        summary.addWidget(self.project_summary)
+        toolbar.addLayout(summary, 1)
+        self.prepare_button = self._button("生成时间轴", self.prepare_project, toolbar)
         self.source_button = self._button("项目设置…", self.source_requested.emit, toolbar)
+        self.save_button = self._button("保存工程", self.save_project, toolbar)
+        self.save_button.setIcon(icon("save"))
         self.render_button = self._button("导出视频", self.render_video, toolbar)
         self.render_button.setProperty("primary", True)
-        input_layout.addLayout(toolbar)
-        summary = QHBoxLayout()
-        self.project_summary = _SummaryLabel("创建工程时选择歌曲、歌词来源和制作设置，然后开始编辑。")
-        summary.addWidget(self.project_summary, 1)
-        self.prepare_button = self._button("生成时间轴", self.prepare_project, summary)
-        input_layout.addLayout(summary)
+        self.render_button.setIcon(icon("export", "#ffffff"))
         # Keep the legacy adapters available for integrations. Project materials
         # are configured in the project dialog and never occupy the editor area.
         self.name_edit = QLineEdit(self)
@@ -297,7 +298,15 @@ class WorkspacePage(QWidget):
             adapter.hide()
         layout.addWidget(self.input_bar)
         self.document_status = _SummaryLabel("先创建或打开工程。")
-        layout.addWidget(self.document_status)
+        self.document_status.setObjectName("setupHint")
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.document_status, 1)
+        self.large_lyrics = QCheckBox("放大校准歌词")
+        self.large_lyrics.setToolTip("只放大试听区的歌词。取消勾选可查看成片字幕布局，导出样式不受影响。")
+        self.large_lyrics.toggled.connect(self.editor.preview.set_large_lyrics)
+        self.large_lyrics.setChecked(True)
+        status_row.addWidget(self.large_lyrics)
+        layout.addLayout(status_row)
         self.content = QSplitter(Qt.Orientation.Vertical)
         self.content.addWidget(self.editor)
         self.content.addWidget(self.outputs)
@@ -312,16 +321,30 @@ class WorkspacePage(QWidget):
         self.empty_title.setObjectName("pageTitle")
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_title)
-        self.empty_description = QLabel("创建工程，依次选择歌词来源、处理方式与外观；保存后进入编辑。")
+        self.empty_description = QLabel()
         self.empty_description.setWordWrap(True)
         self.empty_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_description)
-        actions = QHBoxLayout()
+        self.quick_start = QuickStart()
+        card = QHBoxLayout()
+        card.addStretch()
+        card.addWidget(self.quick_start, 10)
+        card.addStretch()
+        empty_layout.addLayout(card)
+        self.start_actions = QWidget()
+        self.start_actions.setObjectName("startActions")
+        actions = QHBoxLayout(self.start_actions)
+        actions.setContentsMargins(0, 12, 0, 0)
+        actions.setSpacing(16)
         actions.addStretch()
-        self.new_button = self._button("新建工程", self.new_requested.emit, actions)
-        self.open_button = self._button("打开工程", self.open_requested.emit, actions)
+        self.new_button = self._button("自定义新建", self.new_requested.emit, actions)
+        self.new_button.setIcon(icon("plus"))
+        self.open_button = self._button("打开已有工程", self.open_requested.emit, actions)
+        self.open_button.setIcon(icon("open"))
+        self.recent_button = QPushButton(icon("recent"), "最近使用")
+        actions.addWidget(self.recent_button)
         actions.addStretch()
-        empty_layout.addLayout(actions)
+        empty_layout.addWidget(self.start_actions)
         empty_layout.addStretch()
         self.pages.addWidget(self.empty_page)
         self.pages.addWidget(self.content)
@@ -410,6 +433,15 @@ class WorkspacePage(QWidget):
                 f"{self.project_summary.text()}\n{self.project_directory}".rstrip()
             )
             self.pages.setCurrentWidget(self.content if self._has_document else self.empty_page)
+            self.input_bar.setVisible(self.has_project)
+            self.document_status.setVisible(self.has_project)
+            self.large_lyrics.setVisible(self._has_document)
+            self.quick_start.setVisible(not self.has_project)
+            self.start_actions.setVisible(not self.has_project)
+            self.empty_title.setVisible(self.has_project)
+            self.empty_description.setVisible(self.has_project)
+            self.results_button.setVisible(self.has_project)
+            self.activity.setVisible(self.has_project)
             self.save_button.setEnabled(self.has_project and not self.runner.is_busy)
             self.source_button.setEnabled(self.has_project and not self.runner.is_busy)
             self.render_button.setEnabled(self._has_document and not self.runner.is_busy)
@@ -451,7 +483,7 @@ class WorkspacePage(QWidget):
     def _song_changed(self, path: str) -> None:
         if self._syncing:
             return
-        is_video = Path(path).suffix.lower() in _VIDEO_EXTENSIONS
+        is_video = Path(path).suffix.lower() in VIDEO
         self._syncing = True
         try:
             self.make.controls["audio_file"].set_value("" if is_video else path)
@@ -494,7 +526,7 @@ class WorkspacePage(QWidget):
             "视频与图片 (*.mp4 *.mkv *.mov *.webm *.avi *.png *.jpg *.jpeg *.webp *.bmp)",
         )
         if path:
-            key = "video_file" if Path(path).suffix.lower() in _VIDEO_EXTENSIONS else "cover_file"
+            key = "video_file" if Path(path).suffix.lower() in VIDEO else "cover_file"
             self._syncing = True
             try:
                 if key == "cover_file":
@@ -533,6 +565,7 @@ class WorkspacePage(QWidget):
 
     def _busy_changed(self, busy: bool) -> None:
         self.input_bar.setEnabled(not busy)
+        self.quick_start.setEnabled(not busy)
         self.editor.setEnabled(not busy)
         self.make.setEnabled(not busy)
         if busy:
@@ -571,7 +604,7 @@ class WorkspacePage(QWidget):
     def _update_creation_status(self, settings: dict) -> None:
         if not self.has_project:
             title = "开始制作一首歌"
-            description = "创建工程，依次选择歌词来源、处理方式与外观；保存后自动生成时间轴并进入编辑。"
+            description = "导入歌曲，确认歌词后即可生成时间轴。"
         elif self._preparing_timeline:
             title = "正在生成时间轴"
             description = "正在载入歌词并处理时间轴。首次 AI 识别可能需要下载模型；完成后会自动进入编辑。"
