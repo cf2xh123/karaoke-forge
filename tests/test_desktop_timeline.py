@@ -858,6 +858,24 @@ def test_english_pronunciation_switch_filters_saved_spans_and_legacy_whole_readi
     widget.close()
 
 
+def test_native_highlight_keeps_sung_clock_when_only_trailing_silence_is_cut(app):
+    source = LyricsDocument([
+        LyricLine("今天", 1, 19.98, [KaraokeToken("今", 1.5, 2), KaraokeToken("天", 3, 4)]),
+        LyricLine("明天", 20, 22),
+    ])
+    widget = show(LyricPreviewWidget(), app)
+    widget.set_document(source)
+    widget.set_position(1.75)
+    assert widget.highlight_fractions(0) == [0.5, 0]
+    widget.set_position(2.5)
+    assert widget.highlight_fractions(0) == [1, 0]
+    widget.set_position(3.5)
+    assert widget.highlight_fractions(0) == [1, 0.5]
+    widget.set_position(6)
+    assert widget.preview_rows() == []
+    widget.close()
+
+
 def test_plain_lrc_estimated_gap_and_same_row_replacement_use_ass_timing(app):
     source = LyricsDocument([LyricLine("a", 0, 20), LyricLine("b", 20, 22)])
     widget = show(LyricPreviewWidget(), app)

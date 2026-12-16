@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -46,8 +46,10 @@ from ..projects import (
 from ..web import UiJobResult, _default_output_root
 from .common import JobRunner
 from .editor_page import EditorPage
+from .icons import icon
 from .make_page import MakePage
 from .project_dialog import ProjectDialog
+from .quick_start import ProjectInputs
 from .tools_page import SettingsPage, ToolsPage
 from .workspace import WorkspacePage
 
@@ -208,6 +210,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"Karaoke Forge {__version__} · 本地卡拉 OK 工作台")
+        self.setWindowIcon(icon("wave", "#0b917f"))
         self.resize(1380, 900)
         self.setMinimumSize(900, 640)
         self.settings = QSettings("KaraokeForge", "Desktop")
@@ -236,23 +239,34 @@ class MainWindow(QMainWindow):
         rail.setObjectName("navigationRail")
         rail.setFixedWidth(150)
         rail_layout = QVBoxLayout(rail)
-        brand = QLabel("KARAOKE\nFORGE")
+        rail_layout.setContentsMargins(10, 22, 10, 14)
+        rail_layout.setSpacing(8)
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(6, 0, 0, 0)
+        logo = QLabel()
+        logo.setPixmap(icon("wave", "#71eed0").pixmap(32, 32))
+        brand_row.addWidget(logo)
+        brand = QLabel("Karaoke\nForge")
         brand.setObjectName("brand")
-        rail_layout.addWidget(brand)
-        version = QLabel(f"原生桌面工作台\nv{__version__}")
-        version.setObjectName("subtle")
-        rail_layout.addWidget(version)
+        brand_row.addWidget(brand, 1)
+        rail_layout.addLayout(brand_row)
+        rail_layout.addSpacing(20)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
-        self.navigation.addItems(["项目编辑", "歌词工具", "环境设置"])
+        self.navigation.setIconSize(QSize(19, 19))
+        for key, name in (("studio", "项目编辑"), ("lyrics", "歌词工具"), ("settings", "环境设置")):
+            self.navigation.addItem(QListWidgetItem(icon(key, "#c2e5dd"), name))
         rail_layout.addWidget(self.navigation, 1)
-        new_project = QPushButton("新建工程…")
+        new_project = QPushButton(icon("plus", "#e3f2ee"), "新建工程")
         new_project.clicked.connect(self.new_project_dialog)
         rail_layout.addWidget(new_project)
-        open_project = QPushButton("打开工程…")
+        open_project = QPushButton(icon("open", "#e3f2ee"), "打开工程")
         open_project.clicked.connect(self.open_project_dialog)
         rail_layout.addWidget(open_project)
-        rail_layout.addWidget(QLabel("本地处理 · 文件留在本机"))
+        version = QLabel(f"本地处理   ·   v{__version__}")
+        version.setObjectName("subtle")
+        version.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        rail_layout.addWidget(version)
         root.addWidget(rail)
         self.pages = QStackedWidget()
         for page in [self.workspace, self.tools, self.environment]:
@@ -267,7 +281,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
         self.statusBar().addPermanentWidget(self.progress)
-        self.statusBar().showMessage("就绪 · 新建工程并保存配置，或打开已保存的工程")
+        self.progress.hide()
+        self.statusBar().showMessage("就绪 · 选择本地歌曲、粘贴歌曲链接或打开已有工程")
         self.runner.busy_changed.connect(self._busy_changed)
         self.runner.message.connect(self.statusBar().showMessage)
         self.runner.message.connect(self.outputs.log.appendPlainText)
@@ -279,6 +294,7 @@ class MainWindow(QMainWindow):
         self.tools.open_requested.connect(self.open_project)
         self.workspace.open_requested.connect(self.open_project_dialog)
         self.workspace.new_requested.connect(self.new_project_dialog)
+        self.workspace.quick_start.selected.connect(self._create_project)
         self.workspace.source_requested.connect(self.edit_project_sources)
         self.workspace.changed.connect(self.setWindowModified)
         self.setWindowTitle(self.windowTitle() + "[*]")
@@ -309,6 +325,7 @@ class MainWindow(QMainWindow):
         self.project_settings_action.triggered.connect(self.edit_project_sources)
         menu.addAction(self.project_settings_action)
         self.recent = menu.addMenu("最近的工程")
+        self.workspace.recent_button.setMenu(self.recent)
         self.recent.aboutToShow.connect(self._refresh_recent)
         menu.addSeparator()
         close_action = QAction("退出", self)
@@ -336,9 +353,9 @@ class MainWindow(QMainWindow):
             lambda: QMessageBox.information(
                 self,
                 "使用流程",
-                "1. 新建工程：选择保存位置、音频和歌词来源。\n"
-                "2. 配置 AI 对齐、字幕外观和输出选项，确认后保存工程并进入编辑。\n"
-                "3. 生成时间轴后，在编辑区试听、调整歌词，完成后导出视频。\n\n"
+                "1. 拖入歌曲和歌词，或粘贴歌曲链接。确认素材后点“保存并生成时间轴”。\n"
+                "2. 试听时选中一句，在开唱处用“首词对齐播放头”校准这一句或整段。\n"
+                "3. 检查待核对句，完成后导出视频。\n\n"
                 "项目设置可随时修改，保存工程会保留配置、素材和当前歌词。\n"
                 "当前句逐词与整曲时间轴在同一区域切换；空格播放 / 暂停，输入文字时仍输入空格。\n"
                 "桌面版与网页版共用工程 JSON，旧工程可从“文件”菜单打开。",
@@ -364,6 +381,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
 
     def _busy_changed(self, busy: bool) -> None:
+        self.progress.setVisible(busy)
         self.progress.setRange(0, 0 if busy else 1)
         if not busy:
             self.progress.setValue(0)
@@ -396,18 +414,24 @@ class MainWindow(QMainWindow):
             self.open_project(path)
 
     def new_project_dialog(self) -> None:
+        self._create_project()
+
+    def _create_project(self, inputs: ProjectInputs | None = None) -> None:
         if self.runner.is_busy or self.workspace.is_saving_revision:
             QMessageBox.information(self, "任务进行中", "请等待当前任务完成后再新建工程。")
             return
         dialog = ProjectDialog(self, default_settings=self.make.get_settings())
         replacement_allowed = False
         try:
+            if inputs:
+                dialog.prefill(inputs)
             while dialog.exec() == QDialog.DialogCode.Accepted:
                 if not replacement_allowed:
                     if not self._allow_replace():
                         return
                     replacement_allowed = True
                 if self.workspace.start_project(dialog.project_settings(), dialog.project_directory()):
+                    self.workspace.quick_start.link.clear()
                     self.navigation.setCurrentRow(0)
                     self.statusBar().showMessage(self.workspace.activity.text())
                     return

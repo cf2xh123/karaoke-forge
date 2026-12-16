@@ -37,6 +37,13 @@ _MODELSCOPE_MODEL_ALIASES = {
     "turbo": "large-v3-turbo",
 }
 
+# Allow a quiet instrumental intro to be followed by a vocal passage before
+# committing to a language. A confident first window still exits immediately.
+_SONG_LANGUAGE_DETECTION = {
+    "language_detection_segments": 3,
+    "language_detection_threshold": 0.8,
+}
+
 
 class TranscriptionError(RuntimeError):
     pass
@@ -416,6 +423,20 @@ def predownload_faster_whisper_model(
     return result
 
 
+def _with_song_language_detection(method: Callable, *args: object, **options: object):
+    """Give transcription and standalone alignment the same intro handling."""
+    if options.get("language") is None:
+        try:
+            return method(*args, **options, **_SONG_LANGUAGE_DETECTION)
+        except TypeError as exc:
+            # Older faster-whisper installations lack the detection options.
+            if "unexpected keyword" not in str(exc) or not any(
+                key in str(exc) for key in _SONG_LANGUAGE_DETECTION
+            ):
+                raise
+    return method(*args, **options)
+
+
 def transcribe_with_faster_whisper(
     audio_path: str | Path,
     *,
@@ -461,17 +482,19 @@ def transcribe_with_faster_whisper(
         if hotwords:
             transcription_options["hotwords"] = hotwords[:400]
         try:
-            segments, info = whisper_model.transcribe(str(audio), **transcription_options)
+            segments, info = _with_song_language_detection(
+                whisper_model.transcribe, str(audio), **transcription_options,
+            )
         except TypeError as exc:
-            # hotwords was added after the first faster-whisper releases. Keep
-            # local installations usable while still applying the safer window
-            # conditioning options supported by older versions.
+            # Preserve the lyric hint on versions without hotwords support.
             if "hotwords" not in transcription_options or "hotwords" not in str(exc).lower():
                 raise
             fallback_hint = transcription_options.pop("hotwords")
             if not transcription_options.get("initial_prompt"):
                 transcription_options["initial_prompt"] = fallback_hint
-            segments, info = whisper_model.transcribe(str(audio), **transcription_options)
+            segments, info = _with_song_language_detection(
+                whisper_model.transcribe, str(audio), **transcription_options,
+            )
         words: list[RecognizedWord] = []
         for segment in segments:
             if progress:
@@ -599,7 +622,8 @@ def force_align_lyrics_with_faster_whisper(
     language = language or lyrics.metadata.get("language")
     if not language:
         try:
-            language = str(whisper_model.detect_language(audio=audio)[0])
+            detection = _with_song_language_detection(whisper_model.detect_language, audio=audio)
+            language = str(detection[0])
         except Exception as exc:
             raise TranscriptionError(f"精准对齐无法确定歌词语言：{exc}") from exc
     try:
@@ -631,7 +655,11 @@ def force_align_lyrics_with_faster_whisper(
         else:
             core_start = line.start
             core_end = line.end
-        window_start = max(0.0, min(line.start, core_start) - window_margin)
+        # The native DTW path starts at frame zero. A leading margin therefore
+        # becomes part of the first word, often stealing the previous phrase
+        # and failing the boundary checks even when all later words are sound.
+        # Preserve the coarse first-word delay and keep context only at the end.
+        window_start = max(0.0, line.start, core_start)
         window_end = min(duration, max(core_end, min(line.end, core_end + 1.5)) + window_margin)
         if visible_index:
             _previous_index, previous_line = visible_lines[visible_index - 1]
@@ -654,8 +682,10 @@ def force_align_lyrics_with_faster_whisper(
                 if progress:
                     progress(f"精准对齐保留第 {line_index + 1} 行：检测到重叠演唱行")
                 continue
-            if next_line.start is not None and next_line.start > core_end + 0.10:
-                window_end = min(window_end, (core_end + next_line.start) / 2)
+            if next_line.start is not None:
+                # Keep at most half the gap, even for tightly spaced lyrics.
+                midpoint = (core_end + next_line.start) / 2
+                window_end = min(window_end, midpoint, next_line.start)
         if window_end - window_start < 0.20 or window_end - window_start > 28.0:
             skipped_lines += 1
             if progress:
@@ -708,14 +738,14 @@ def force_align_lyrics_with_faster_whisper(
             if not split_display_units(text):
                 continue
             start = window_start + max(0.0, float(item.get("start", 0.0)))
-            end = window_start + max(0.0, float(item.get("end", 0.0)))
-            if end <= start or start > window_end + 0.05:
+            end = min(window_end, window_start + float(item.get("end", 0.0)))
+            if end <= start:
                 continue
             line_words.append(
                 RecognizedWord(
                     text=text,
                     start=start,
-                    end=min(window_end, end),
+                    end=end,
                     confidence=float(item.get("probability", 0.0)),
                 )
             )

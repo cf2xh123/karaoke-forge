@@ -1,6 +1,6 @@
 # Karaoke Forge
 
-> The current release is `1.0.2`. Windows users can extract the portable ZIP and run the
+> The current release is `1.1.0`. Windows users can extract the portable ZIP and run the
 > native workspace directly. Python, Qt, FFmpeg, and CPU vocal-separation runtimes are
 > included; recognition and separation models download on first use. Recognition models
 > default to anonymous ModelScope downloads, without administrator access or system `PATH` changes.
@@ -24,9 +24,17 @@ tools and desktop, alignment, online-source, and pronunciation dependencies as n
 It opens a native window without a browser or local HTTP server. The existing web launcher remains available; both UIs
 use the same project JSON and processing pipeline.
 
-The desktop workflow starts with **New project (Ctrl+N)**: choose a project folder,
-song/MV and lyric source, configure alignment and appearance, then confirm creation. The project
-is saved first; complete inputs automatically load existing timing or start AI alignment, with
+Drop a song or voiced MV on the desktop home screen. The app suggests matching lyrics,
+a name and an unused project folder. Drop a specific lyric file and cover with the song
+to choose them explicitly. You can also paste a NetEase, QQ Music or UtaTen link.
+Confirm usage rights before retrieval and provide local audio for QQ Music and UtaTen.
+**New project (Ctrl+N)** opens manual setup, including pasted lyrics.
+
+Check language, model and timing preferences, then save directly from the first screen.
+Automatic mode preserves existing word timings and refines line-level lyrics.
+Appearance and output options are under **More settings**. Desktop exports use a built-in
+cover when the song has audio and lyrics but no MV or album art. The project
+is saved first. Complete inputs automatically load existing timing or start AI alignment, with
 progress shown before the editor is ready. Missing inputs or preparation failures leave the
 saved configuration available with a clear correction or retry action. Source links and initial
 processing options belong to **Project settings**, which can be reopened later.
@@ -39,6 +47,10 @@ runs in background threads. Unsaved lyric edits are checked before replacing a p
 or closing; running jobs finish before the app exits.
 
 The current-line word timeline, song overview and advanced edits share one tabbed area.
+For a uniform delay, turn off playhead following, select the line and seek to the first
+sung word. Align the first word to the playhead for this line, this and subsequent lines,
+or the entire song. Enlarged lyrics affect only the editing preview. Toggle them off to
+check the export layout.
 Drag the splitter to adjust preview and timing space. Space toggles playback while ordinary
 text inputs retain spaces. Word starts, ends and whole tokens can be adjusted independently,
 with linked boundaries available as an explicit option. Confirming a new project starts timeline

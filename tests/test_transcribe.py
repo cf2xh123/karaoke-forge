@@ -6,7 +6,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from karaoke_forge.models import LyricLine, LyricsDocument
+from karaoke_forge.align import apply_forced_line_alignments
+from karaoke_forge.models import KaraokeToken, LyricLine, LyricsDocument
 from karaoke_forge.network import configure_model_download_settings
 from karaoke_forge.transcribe import (
     PINNED_MODEL_REVISIONS,
@@ -132,6 +133,8 @@ def test_song_transcription_scans_the_complete_track_by_default(tmp_path, monkey
 
     assert received["vad_filter"] is False
     assert received["condition_on_previous_text"] is False
+    assert received["language_detection_segments"] == 3
+    assert received["language_detection_threshold"] == 0.8
     assert result.detected_language == "ja"
     assert len(result.words) == 1
     assert len(model_options) == 1
@@ -142,6 +145,40 @@ def test_song_transcription_scans_the_complete_track_by_default(tmp_path, monkey
     assert any("正在检查 Whisper 模型 small 的本地缓存" in item for item in messages)
     assert any("Whisper 模型 small 已就绪" in item for item in messages)
     assert all("50.0%" not in item for item in messages)
+
+
+def test_song_transcription_keeps_explicit_language_without_detection(tmp_path):
+    audio = tmp_path / "song.wav"
+    audio.write_bytes(b"audio")
+
+    def transcribe(path, **kwargs):
+        assert kwargs["language"] == "zh"
+        assert not any(key.startswith("language_detection_") for key in kwargs)
+        word = SimpleNamespace(word="歌", start=1.0, end=1.5, probability=0.95)
+        return [SimpleNamespace(words=[word])], SimpleNamespace(language="zh")
+
+    result = transcribe_with_faster_whisper(
+        audio, language="zh", whisper_model=SimpleNamespace(transcribe=transcribe),
+    )
+    assert result.detected_language == "zh"
+
+
+def test_legacy_transcription_retries_without_language_options_and_hotwords(tmp_path):
+    audio = tmp_path / "song.wav"
+    audio.write_bytes(b"audio")
+
+    def transcribe(path, *, language, beam_size, word_timestamps, vad_filter,
+                   condition_on_previous_text, initial_prompt):
+        assert language is None
+        assert initial_prompt == "alpha beta"
+        assert not condition_on_previous_text
+        word = SimpleNamespace(word="alpha", start=1.0, end=1.5, probability=0.95)
+        return [SimpleNamespace(words=[word])], SimpleNamespace(language="en")
+
+    result = transcribe_with_faster_whisper(
+        audio, hotwords="alpha beta", whisper_model=SimpleNamespace(transcribe=transcribe),
+    )
+    assert result.detected_language == "en"
 
 
 def test_missing_model_reports_actionable_network_error(tmp_path, monkeypatch) -> None:
@@ -489,9 +526,17 @@ def test_invalid_local_model_does_not_report_hub_network_failure(tmp_path, monke
     assert received_model == [str(model.resolve())]
 
 
+@pytest.mark.parametrize(
+    "delay,first_frame,next_start,window_samples",
+    [(0.0, 0, None, 260), (0.2, 0, None, 240), (0.2, 2, 12.04, 182)],
+)
 def test_forced_alignment_uses_native_model_and_preserves_absolute_line_index(
     tmp_path,
     monkeypatch,
+    delay,
+    first_frame,
+    next_start,
+    window_samples,
 ) -> None:
     """Short line windows must not be padded before their real frame count is recorded."""
 
@@ -568,7 +613,7 @@ def test_forced_alignment_uses_native_model_and_preserves_absolute_line_index(
             )
             # Three timestamp jumps delimit two real lyric words plus EOT.
             result = SimpleNamespace(
-                alignments=[(0, 0), (0, 4), (1, 10), (1, 14), (2, 24)],
+                alignments=[(0, first_frame), (0, 4), (1, 6), (1, 14), (2, 16)],
                 text_token_probs=[0.96, 0.92],
             )
             return [result]
@@ -586,10 +631,19 @@ def test_forced_alignment_uses_native_model_and_preserves_absolute_line_index(
     lyrics = LyricsDocument(
         lines=[
             LyricLine(text="metadata", hidden=True),
-            LyricLine(text="alpha beta", start=10.0, end=12.0),
+            LyricLine(
+                text="alpha beta", start=10.0, end=12.0,
+                tokens=[
+                    KaraokeToken("alpha ", 10.0 + delay, 11.0),
+                    KaraokeToken("beta", 11.0, 12.0),
+                ] if delay else [],
+            ),
         ],
         metadata={"language": "en"},
     )
+    if next_start is not None:
+        # A timed interlude also bounds the safe trailing context.
+        lyrics.lines.append(LyricLine(text="", start=next_start, end=13.0))
 
     result = force_align_lyrics_with_faster_whisper(
         audio_path,
@@ -602,11 +656,15 @@ def test_forced_alignment_uses_native_model_and_preserves_absolute_line_index(
     assert result.aligned_lines == 1
     assert result.lines[0].line_index == 1
     assert [word.text for word in result.lines[0].words] == ["alpha", " beta"]
-    # The native timestamps are relative to the 9.4-second line window.
-    assert result.lines[0].words[0].start == pytest.approx(9.4)
-    assert result.lines[0].words[1].start == pytest.approx(10.4)
-    assert result.lines[0].words[1].end == pytest.approx(11.8)
-    assert extractor_calls == [{"samples": 320, "padding": False}]
+    # A zero native start must not manufacture a 600 ms early first word.
+    onset = 10.0 + delay
+    assert result.lines[0].words[0].start == pytest.approx(onset + first_frame / 10)
+    assert result.lines[0].words[1].start == pytest.approx(onset + 0.6)
+    assert result.lines[0].words[1].end == pytest.approx(onset + 1.6)
+    refined, accepted = apply_forced_line_alignments(lyrics, {1: result.lines[0].words})
+    assert accepted == 1
+    assert refined.lines[1].tokens[0].start == pytest.approx(onset + first_frame / 10)
+    assert extractor_calls == [{"samples": window_samples, "padding": False}]
     assert len(pad_calls) == 1
     assert pad_calls[0][0].shape == (80, 120)
     assert pad_calls[0][1] == 3000

@@ -177,7 +177,7 @@ def _apply_precise_forced_alignment(
     options: AlignOptions,
     whisper_model: object | None,
     *,
-    protect_existing_word_timing: bool,
+    protected_lyrics: LyricsDocument | None,
     progress: Callable[[str], None] | None,
 ) -> tuple[LyricsDocument, AlignmentReport]:
     for key in (
@@ -205,7 +205,8 @@ def _apply_precise_forced_alignment(
             document,
             {item.line_index: item.words for item in forced.lines},
             minimum_coverage=options.minimum_coverage,
-            protect_existing_word_timing=protect_existing_word_timing,
+            protect_existing_word_timing=protected_lyrics is not None,
+            timing_reference=protected_lyrics,
         )
         if accepted_lines:
             document = refined
@@ -437,7 +438,7 @@ def align_audio_and_lyrics(
         transcription,
         options,
         whisper_model,
-        protect_existing_word_timing=False,
+        protected_lyrics=None,
         progress=progress,
     )
     document.metadata["generator"] = "Karaoke Forge"
@@ -530,7 +531,7 @@ def refine_audio_word_timing(
         transcription,
         options,
         whisper_model,
-        protect_existing_word_timing=protect_existing_word_timing,
+        protected_lyrics=visible_lyrics if protect_existing_word_timing else None,
         progress=progress,
     )
     annotate_alignment_review(

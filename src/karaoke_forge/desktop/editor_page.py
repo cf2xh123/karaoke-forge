@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -42,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..editor import (
+    align_editor_to_playhead,
     apply_editor_rows,
     apply_pronunciation_rows,
     apply_token_timing,
@@ -66,7 +69,38 @@ from ..projects import (
 )
 from ..web import _default_output_root, _safe_stem
 from .common import PathPicker
+from .icons import icon
 from .timeline import LyricPreviewWidget, TimelineWidget, TokenTimelineWidget
+
+_EDITOR_STYLE = """
+QSplitter::handle { background: transparent; }
+QSplitter::handle:hover { background: #d4e8e3; }
+QPushButton { padding: 4px 8px; min-height: 18px; }
+QComboBox, QDoubleSpinBox { padding: 4px 6px; }
+QTabBar::tab { padding: 5px 12px; }
+QStackedWidget { background: white; }
+QFrame#lyricsPanel { background: white; border: 1px solid #dce6e5; border-radius: 8px; }
+QLabel#lyricsTitle { font-size: 16px; font-weight: 700; color: #173536; }
+QLabel#lyricsCount, QLabel#selectedWord { color: #526d6b; }
+QFrame#lyricsPanel QTableWidget { border: none; padding: 0; }
+QFrame#lyricsPanel QHeaderView::section { padding: 7px 2px; }
+QFrame#alignmentReview { background: #fff6e4; border-radius: 8px; }
+QFrame#alignmentReview QLabel { color: #92510f; font-weight: 600; }
+QFrame#alignmentReview QLabel#reviewCoverage { font-size: 11px; font-weight: 400; }
+QFrame#alignmentReview QPushButton { border: 1px solid #ecd6af; color: #805016; }
+QFrame#alignmentReview QPushButton:hover { background: #ffefd0; }
+QFrame#alignmentReview QPushButton:disabled { background: #fff9ec; color: #ae9d80; }
+QFrame#playerPanel { background: white; border-radius: 8px; }
+QLabel#playbackClock { color: #173536; font-weight: 600; }
+QPushButton#alignWord { background: #e6f6f1; border-color: #b8e4d8; color: #096658; }
+QPushButton#alignWord:hover { background: #d3f0e7; }
+QPushButton#alignWord:disabled { background: #f2f5f5; color: #869897; border-color: #dde8e6; }
+QSlider::groove:horizontal { height: 5px; border-radius: 2px; background: #e0eae8; }
+QSlider::sub-page:horizontal { background: #108574; border-radius: 2px; }
+QSlider::handle:horizontal {
+    background: white; border: 2px solid #108574; width: 9px; margin: -4px 0; border-radius: 6px;
+}
+"""
 
 
 def _copy_document(document: LyricsDocument) -> LyricsDocument:
@@ -212,10 +246,21 @@ def _write_exports(
 class _DraftDelegate(QStyledItemDelegate):
     """Expose live cell edits before Qt commits its editor back into the table."""
 
-    def __init__(self, page, table):
+    def __init__(self, page, table, time_columns):
         super().__init__(table)
         self.page = page
+        self.time_columns = time_columns
         self.closeEditor.connect(lambda *_: page._finish_cell_edit())
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if index.column() in self.time_columns:
+            # Keep full precision in the model and editor, even for fractional LRC timing.
+            try:
+                option.text = f"{float(option.text):.3f}"
+            except ValueError:
+                pass
+            option.displayAlignment = Qt.AlignmentFlag.AlignCenter
 
     def createEditor(self, parent, option, index):
         editor = super().createEditor(parent, option, index)
@@ -409,46 +454,74 @@ class EditorPage(QWidget):
         layout.addWidget(self.actions_bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        left = QWidget()
+        splitter.setHandleWidth(9)
+        splitter.setStyleSheet(_EDITOR_STYLE)
+        left = QFrame()
+        left.setObjectName("lyricsPanel")
         left.setMinimumWidth(330)
         left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setContentsMargins(7, 8, 7, 6)
+        left_layout.setSpacing(8)
         row_actions = QHBoxLayout()
+        row_actions.setSpacing(5)
+        title = QLabel("歌词")
+        title.setObjectName("lyricsTitle")
+        row_actions.addWidget(title)
+        self.lyric_count = QLabel()
+        self.lyric_count.setObjectName("lyricsCount")
+        self.lyric_count.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        row_actions.addWidget(self.lyric_count, 1)
+        self.apply_rows_button = self._button("应用", self.apply_pending, row_actions)
+        self.apply_rows_button.setToolTip("应用表格中的修改")
+        self.apply_rows_button.setProperty("primary", True)
         self._button("上一句", lambda: self.select_line(self._selected - 1), row_actions)
         self._button("下一句", lambda: self.select_line(self._selected + 1), row_actions)
-        self._button("隐藏 / 显示", self.toggle_hidden, row_actions)
-        self._button("删除", self.delete_line, row_actions)
+        self.edit_line_button = QPushButton("编辑")
+        self.edit_line_button.setToolTip("插入、隐藏、显示或删除当前句")
+        edit_menu = QMenu(self.edit_line_button)
+        edit_menu.addAction("上方插入").triggered.connect(lambda: self.insert_line(False))
+        edit_menu.addAction("下方插入").triggered.connect(lambda: self.insert_line(True))
+        edit_menu.addSeparator()
+        edit_menu.addAction("隐藏 / 显示").triggered.connect(self.toggle_hidden)
+        edit_menu.addAction("删除当前句").triggered.connect(self.delete_line)
+        self.edit_line_button.setMenu(edit_menu)
+        row_actions.addWidget(self.edit_line_button)
         left_layout.addLayout(row_actions)
-        insertion = QHBoxLayout()
-        self._button("上方插入", lambda: self.insert_line(False), insertion)
-        self._button("下方插入", lambda: self.insert_line(True), insertion)
-        self._button("应用表格修改", self.apply_pending, insertion)
-        left_layout.addLayout(insertion)
-        self.review_bar = QWidget()
+        self.review_bar = QFrame()
         self.review_bar.setObjectName("alignmentReview")
-        self.review_bar.setStyleSheet(
-            "#alignmentReview { background-color: #fff3d7; border: 1px solid #ddbc70;"
-            " border-radius: 4px; }"
-            "#alignmentReview QLabel { color: #704b07; border: none; background: transparent; }"
-        )
-        review_layout = QVBoxLayout(self.review_bar)
-        review_layout.setContentsMargins(6, 6, 6, 6)
+        review_actions = QHBoxLayout(self.review_bar)
+        review_actions.setContentsMargins(8, 6, 6, 6)
+        review_actions.setSpacing(4)
+        review_layout = QVBoxLayout()
+        review_layout.setSpacing(1)
         self.review_label = QLabel()
-        self.review_label.setWordWrap(True)
         review_layout.addWidget(self.review_label)
-        review_actions = QHBoxLayout()
-        self._button("上一待核对句", lambda: self.select_review_line(-1), review_actions)
-        self._button("下一待核对句", lambda: self.select_review_line(1), review_actions)
-        review_actions.addStretch()
-        review_layout.addLayout(review_actions)
+        self.review_coverage = QLabel()
+        self.review_coverage.setObjectName("reviewCoverage")
+        review_layout.addWidget(self.review_coverage)
+        review_actions.addLayout(review_layout, 1)
+        self._button("上一条", lambda: self.select_review_line(-1), review_actions).setToolTip(
+            "跳到上一句待核对歌词"
+        )
+        self._button("下一条", lambda: self.select_review_line(1), review_actions).setToolTip(
+            "跳到下一句待核对歌词"
+        )
         self.review_confirm_button = self._button(
-            "当前句已核对", self.confirm_review_line, review_layout
+            "已核对", self.confirm_review_line, review_actions
         )
         self.review_confirm_button.setToolTip(
-            "确认已试听核对当前句，保留歌词和时间；可以通过撤销恢复待核对标记。"
+            "确认当前句已核对，保留歌词和时间。可通过撤销恢复标记。"
         )
         left_layout.addWidget(self.review_bar)
-        self.lines_table = self._table(["序号", "状态", "开始秒", "结束秒", "原文", "翻译"])
+        self.lines_table = self._table(
+            ["行", "状态", "开始", "结束", "原文", "翻译"], time_columns=(2, 3),
+        )
+        self.lines_table.setShowGrid(False)
+        self.lines_table.verticalHeader().setDefaultSectionSize(34)
+        for column in (4, 5):
+            self.lines_table.horizontalHeaderItem(column).setTextAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            )
         for column, width in enumerate((32, 48, 60, 60, 140, 96)):
             self.lines_table.setColumnWidth(column, width)
         lyric_header = self.lines_table.horizontalHeader()
@@ -468,24 +541,27 @@ class EditorPage(QWidget):
         right_layout.setContentsMargins(0, 0, 0, 0)
         self.editing_splitter = QSplitter(Qt.Orientation.Vertical)
         self.editing_splitter.setChildrenCollapsible(False)
-        self.editing_splitter.setStyleSheet(
-            "QPushButton { padding: 4px 8px; min-height: 18px; }"
-            "QComboBox, QDoubleSpinBox { padding: 4px; }"
-            "QTabBar::tab { padding: 4px 10px; }"
-        )
-        preview_panel = QWidget()
+        self.editing_splitter.setHandleWidth(6)
+        preview_panel = QFrame()
+        preview_panel.setObjectName("playerPanel")
         preview_layout = QVBoxLayout(preview_panel)
-        preview_layout.setContentsMargins(0, 0, 0, 0)
-        preview_layout.setSpacing(4)
+        preview_layout.setContentsMargins(0, 0, 0, 5)
+        preview_layout.setSpacing(5)
         self.preview = LyricPreviewWidget()
         # A splitter lets small windows trade preview space for calibration
         # without putting the editing controls below a page scrollbar.
         self.preview.setMinimumSize(200, 100)
         preview_layout.addWidget(self.preview, 1)
         player_row = QHBoxLayout()
+        player_row.setContentsMargins(8, 0, 8, 0)
+        player_row.setSpacing(8)
         self.play_button = self._button("播放", self.toggle_playback, player_row)
+        self.play_button.setProperty("primary", True)
+        self.play_button.setIcon(icon("play", "white"))
+        self.play_button.setToolTip("按空格播放或暂停")
         self._button("停止", self.stop_playback, player_row)
         self.position_label = QLabel("00:00.00")
+        self.position_label.setObjectName("playbackClock")
         player_row.addWidget(self.position_label)
         self.seek_slider = QSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 0)
@@ -504,18 +580,21 @@ class EditorPage(QWidget):
         preview_layout.addLayout(player_row)
 
         follow_row = QHBoxLayout()
+        follow_row.setContentsMargins(8, 0, 8, 0)
+        follow_row.setSpacing(10)
         self.follow_playback = QCheckBox("跟随播放头")
+        self.follow_playback.setToolTip("关闭后，播放时保持选中当前句，方便听音定位首词。")
         self.follow_playback.setChecked(True)
         follow_row.addWidget(self.follow_playback)
-        self.return_playhead_button = self._button(
-            "回到播放头", self.return_to_playhead, follow_row
-        )
         self.snap = QCheckBox("吸附句界")
         self.snap.setChecked(True)
         self.snap.toggled.connect(self._set_snap)
         follow_row.addWidget(self.snap)
         follow_row.addWidget(self.loop)
         follow_row.addStretch()
+        self.return_playhead_button = self._button(
+            "回到播放头", self.return_to_playhead, follow_row
+        )
         preview_layout.addLayout(follow_row)
         self.editing_splitter.addWidget(preview_panel)
 
@@ -532,8 +611,8 @@ class EditorPage(QWidget):
 
         self.token_panel = QWidget()
         token_panel_layout = QVBoxLayout(self.token_panel)
-        token_panel_layout.setContentsMargins(4, 4, 4, 4)
-        token_panel_layout.setSpacing(4)
+        token_panel_layout.setContentsMargins(8, 6, 8, 6)
+        token_panel_layout.setSpacing(5)
         token_heading = QHBoxLayout()
         self.token_boundary_mode = QComboBox()
         self.token_boundary_mode.addItem("独立调整", False)
@@ -543,6 +622,17 @@ class EditorPage(QWidget):
         for value in (1, 2, 4, 8):
             self.token_zoom.addItem(f"逐词 {value:g}×", value)
         token_heading.addWidget(self.token_zoom)
+        token_heading.addStretch()
+        self.align_playhead_button = QPushButton("首词对齐播放头")
+        self.align_playhead_button.setObjectName("alignWord")
+        self.align_playhead_button.setToolTip(
+            "选中歌词，在听到首词时点击，选择要一起平移的范围。\n"
+            "关闭“跟随播放头”可锁定选句。平移保留词间停顿，可撤销。"
+        )
+        align_menu = QMenu(self.align_playhead_button)
+        align_menu.aboutToShow.connect(self._prepare_playhead_menu)
+        self.align_playhead_button.setMenu(align_menu)
+        token_heading.addWidget(self.align_playhead_button)
         token_panel_layout.addLayout(token_heading)
         self.token_timeline = TokenTimelineWidget()
         # The canvas needs room for the ruler, 62 px words and its zoom scrollbar.
@@ -561,7 +651,8 @@ class EditorPage(QWidget):
             lambda: self.token_timeline.set_zoom(float(self.token_zoom.currentData()))
         )
         token_panel_layout.addWidget(self.token_timeline, 1)
-        self.token_selection_label = QLabel("选中一个词；拖动两侧改词首/词尾，拖动词块整体移动。")
+        self.token_selection_label = QLabel()
+        self.token_selection_label.setObjectName("selectedWord")
         # Long lyric fragments stay available in the tooltip and word table;
         # they must not take vertical space away from the draggable word blocks.
         self.token_selection_label.setWordWrap(False)
@@ -581,8 +672,9 @@ class EditorPage(QWidget):
         self.token_adjust_step.setValue(.05)
         self.token_adjust_step.setSuffix(" 秒")
         token_nudges.addWidget(self.token_adjust_step)
-        self._button("−", lambda: self.adjust_selected_token(-1), token_nudges)
-        self._button("+", lambda: self.adjust_selected_token(1), token_nudges)
+        token_nudges.addStretch()
+        self._button("提前", lambda: self.adjust_selected_token(-1), token_nudges)
+        self._button("延后", lambda: self.adjust_selected_token(1), token_nudges)
         token_panel_layout.addLayout(token_nudges)
         self.time_tabs.addTab(self.token_panel, "当前句逐词")
 
@@ -636,7 +728,7 @@ class EditorPage(QWidget):
         tabs = QTabWidget()
         token_page = QWidget()
         token_layout = QVBoxLayout(token_page)
-        self.tokens_table = self._table(["文本", "开始秒", "结束秒"])
+        self.tokens_table = self._table(["文本", "开始秒", "结束秒"], time_columns=(1, 2))
         self.tokens_table.currentCellChanged.connect(self._token_table_selection_changed)
         token_layout.addWidget(self.tokens_table)
         token_actions = QHBoxLayout()
@@ -667,13 +759,13 @@ class EditorPage(QWidget):
         self.time_tabs.addTab(details_scroll, "更多调整")
         self.editing_splitter.addWidget(self.time_tabs)
         self.editing_splitter.setStretchFactor(0, 4)
-        self.editing_splitter.setStretchFactor(1, 3)
-        self.editing_splitter.setSizes([270, 280])
+        self.editing_splitter.setStretchFactor(1, 1)
+        self.editing_splitter.setSizes([420, 260])
         right_layout.addWidget(self.editing_splitter, 1)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 7)
-        splitter.setSizes([450, 720])
+        splitter.setSizes([480, 720])
         layout.addWidget(splitter, 1)
         self.status = QLabel("载入歌词或已保存工程，使用原生时间轴校准。")
         self.status.setWordWrap(True)
@@ -690,14 +782,19 @@ class EditorPage(QWidget):
 
     def _fit_lyric_column(self) -> None:
         """Give spare table width to lyrics without squeezing them out of view."""
-        fixed_width = sum(self.lines_table.columnWidth(column) for column in (0, 1, 2, 3, 5))
+        fixed_width = sum(self.lines_table.columnWidth(column) for column in (0, 2, 3))
         width = max(140, self.lines_table.viewport().width() - fixed_width)
+        # If translation or status won't fit, scroll to it instead of clipping its header.
+        for column in (5, 1):
+            if width - self.lines_table.columnWidth(column) < 140:
+                break
+            width -= self.lines_table.columnWidth(column)
         if self.lines_table.columnWidth(4) != width:
             self.lines_table.setColumnWidth(4, width)
 
-    def _table(self, headers: list[str]) -> QTableWidget:
+    def _table(self, headers: list[str], *, time_columns: tuple[int, ...] = ()) -> QTableWidget:
         table = QTableWidget(0, len(headers))
-        table.setItemDelegate(_DraftDelegate(self, table))
+        table.setItemDelegate(_DraftDelegate(self, table, time_columns))
         table.setHorizontalHeaderLabels(headers)
         table.setAlternatingRowColors(True)
         table.verticalHeader().setVisible(False)
@@ -723,6 +820,8 @@ class EditorPage(QWidget):
             for column, value in enumerate(row):
                 item = QTableWidgetItem("" if value is None else str(value))
                 item.setToolTip(item.text())
+                if table is self.lines_table and column in (0, 1):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if readonly_id and column == 0:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 table.setItem(row_index, column, item)
@@ -730,6 +829,7 @@ class EditorPage(QWidget):
 
     def _render(self) -> None:
         self._rendering = True
+        self.lyric_count.setText(f"{len(self._document.lines)} 句")
         self._fill(self.lines_table, document_to_editor_rows(self._document), readonly_id=True)
         self._update_review_status()
         self._line_baseline = self._values(self.lines_table)
@@ -765,6 +865,7 @@ class EditorPage(QWidget):
         self.token_timeline.set_line(line)
         self.token_timeline.set_selected_token(self._selected_token)
         self._update_token_selection_label()
+        self.align_playhead_button.setEnabled(bool(tokens))
         self.preview.set_current_line(self._selected)
         self.review_confirm_button.setEnabled(self._selected in self._review_indexes)
         self._rendering = previous_rendering
@@ -773,9 +874,11 @@ class EditorPage(QWidget):
         row = self._selected_token
         if 0 <= row < self.tokens_table.rowCount():
             text, start, end = self._values(self.tokens_table)[row]
-            self.token_selection_label.setText(f"第 {row + 1} 词：{text}  ·  {start}–{end} 秒")
+            self.token_selection_label.setText(
+                f"第 {row + 1} 词  {text}   ·   {float(start):.3f} – {float(end):.3f} 秒"
+            )
         else:
-            self.token_selection_label.setText("当前句没有逐词时间；可在逐词表格中增加词块。")
+            self.token_selection_label.setText("当前句没有逐词时间，可在“更多调整”中增加词块。")
         self.token_selection_label.setToolTip(self.token_selection_label.text())
 
     def select_token(self, index: int) -> None:
@@ -840,22 +943,22 @@ class EditorPage(QWidget):
         try:
             value = float(self._document.metadata.get("alignment_coverage", ""))
             if math.isfinite(value) and 0 <= value <= 1:
-                coverage = f" · 匹配覆盖率 {value:.0%}"
+                coverage = f"匹配覆盖率 {value:.0%}"
         except (TypeError, ValueError):
             pass
-        summary = (
-            f"待核对：{len(findings)} 句{coverage}；请试听确认后再导出。"
-            if findings else ""
-        )
-        self.review_label.setText(summary)
+        count = f"待核对 {len(findings)} 句"
+        summary = " · ".join(filter(None, (count, coverage))) if findings else ""
+        self.review_label.setText(count)
+        self.review_coverage.setText(coverage)
+        self.review_coverage.setVisible(bool(coverage))
         self.review_bar.setVisible(bool(findings))
         for index, reasons in findings.items():
             detail = f"第 {index + 1} 句需要核对：" + "；".join(reasons)
             for column in (0, 1):
                 item = self.lines_table.item(index, column)
                 if item is not None:
-                    item.setBackground(QColor("#594319"))
-                    item.setForeground(QColor("#ffdf90"))
+                    item.setBackground(QColor("#fff0d4"))
+                    item.setForeground(QColor("#985610"))
                     item.setToolTip(detail)
         if summary != self._review_summary:
             self._review_summary = summary
@@ -920,9 +1023,10 @@ class EditorPage(QWidget):
         self._sync_dirty()
 
     def _sync_dirty(self) -> None:
+        pending = self._cell_draft or self._has_pending()
+        self.apply_rows_button.setVisible(pending)
         dirty = bool(self._document.lines) and (
-            self._cell_draft
-            or self._has_pending()
+            pending
             or self._document.to_dict() != self._saved_document
             or self.audio_picker.value() != self._saved_audio
             or self.name_edit.text() != self._saved_name
@@ -931,7 +1035,7 @@ class EditorPage(QWidget):
             "● 未保存修改" if dirty else "已保存" if self._document.lines else "尚未载入工程"
         )
         past, future = history_stacks(self._history)
-        self.undo_button.setEnabled(bool(past) or self._cell_draft or self._has_pending())
+        self.undo_button.setEnabled(bool(past) or pending)
         self.redo_button.setEnabled(bool(future))
         if dirty != self._dirty:
             self._dirty = dirty
@@ -1322,6 +1426,35 @@ class EditorPage(QWidget):
 
         self._mutate(change)
 
+    def _prepare_playhead_menu(self) -> None:
+        # Capture the displayed instant before pausing. The media backend can
+        # still deliver a queued position while the user chooses the range.
+        position = self._display_position_ms / 1000
+        line_number = self._selected + 1
+        self.player.pause()
+        menu = self.align_playhead_button.menu()
+        menu.clear()
+        menu.addAction(f"第 {line_number} 句首词 → {position:.3f} 秒").setEnabled(False)
+        menu.addSeparator()
+        for label, scope in (("仅当前句", "line"), ("当前句及之后", "following"), ("整首", "song")):
+            menu.addAction(label).triggered.connect(
+                lambda _checked=False, key=scope: self._align_to_playhead(line_number, position, key)
+            )
+
+    def _align_to_playhead(self, line_number: int, position: float, scope: str) -> None:
+        def apply():
+            document = self.current_document()
+            offset = align_editor_to_playhead(document, line_number, position, scope=scope)
+            if not offset:
+                self._report("首词已对齐播放头。")
+                return
+            # Keep valid drafts as a separate undo step only after validation.
+            self._commit_pending()
+            self._replace(document, selected=line_number - 1)
+            self._report(f"第 {line_number} 句首词已对齐到 {position:.3f} 秒，平移 {offset:+.3f} 秒。")
+
+        self._guard(apply)
+
     def shift_timing(self) -> None:
         def shift(document):
             start_line = self._selected + 1 if self.shift_scope.currentIndex() else 1
@@ -1502,7 +1635,8 @@ class EditorPage(QWidget):
         self._display_playhead(0, follow=False)
 
     def _playback_state_changed(self, state) -> None:
-        if state == QMediaPlayer.PlaybackState.PlayingState:
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        if playing:
             self._media_anchor_ms = (
                 self._seek_target_ms if self._seek_target_ms is not None else self.player.position()
             )
@@ -1510,9 +1644,8 @@ class EditorPage(QWidget):
             self._playhead_timer.start()
         else:
             self._playhead_timer.stop()
-        self.play_button.setText(
-            "暂停" if state == QMediaPlayer.PlaybackState.PlayingState else "播放"
-        )
+        self.play_button.setText("暂停" if playing else "播放")
+        self.play_button.setIcon(icon("pause" if playing else "play", "white"))
 
     def _position_changed(self, milliseconds: int) -> None:
         now = time.monotonic()
@@ -1553,7 +1686,10 @@ class EditorPage(QWidget):
             if line.end is not None and line.start is not None and seconds >= line.end:
                 self.seek(line.start)
                 return
-        if playing and not interacting and not self.loop.isChecked() and not self._has_pending():
+        if (
+            playing and self.follow_playback.isChecked() and not interacting
+            and not self.loop.isChecked() and not self._has_pending()
+        ):
             active = next(
                 (
                     index

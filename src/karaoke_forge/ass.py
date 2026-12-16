@@ -207,15 +207,21 @@ def _text_width(text: str, style: AssStyle) -> float:
     return _fallback_text_width(text, style.font_size)
 
 
-def _karaoke_text(line: LyricLine, render_end: float | None = None) -> str:
+def _karaoke_scale(line: LyricLine, render_end: float | None) -> float:
+    """Removing trailing silence must never speed up words that already fit."""
+    assert line.start is not None
+    if render_end is None or not line.tokens:
+        return 1.0
+    sung_end = max(token.end for token in line.tokens)
+    if sung_end <= render_end + 0.01:
+        return 1.0
+    return max(0.01, render_end - line.start) / max(0.01, sung_end - line.start)
+
+
+def _karaoke_text(line: LyricLine, scale: float) -> str:
     """Build ASS karaoke tags without collapsing pauses between tokens."""
 
     assert line.start is not None
-    assert line.end is not None
-    scale = 1.0
-    if render_end is not None and render_end < line.end - 0.01:
-        source_duration = max(0.01, line.end - line.start)
-        scale = max(0.01, render_end - line.start) / source_duration
 
     def rendered_time(value: float) -> float:
         return line.start + (value - line.start) * scale
@@ -250,10 +256,27 @@ def _karaoke_text(line: LyricLine, render_end: float | None = None) -> str:
     return "".join(parts)
 
 
+def _uses_estimated_words(line: LyricLine, word_timing: str | None) -> bool:
+    """Recognize equal subdivisions left by a line-only import or failed refinement."""
+    if not line.tokens:
+        return True
+    if word_timing not in {"synthetic", "audio-refined", "audio-forced"}:
+        return False
+    assert line.start is not None and line.end is not None
+    step = (line.end - line.start) / len(line.tokens)
+    return all(
+        token.confidence is None
+        and abs(token.start - (line.start + index * step)) <= 0.001
+        and abs(token.end - (line.start + (index + 1) * step)) <= 0.001
+        for index, token in enumerate(line.tokens)
+    )
+
+
 def _estimated_display_end(
     line: LyricLine,
     following: LyricLine | None,
     gap_threshold: float,
+    word_timing: str | None = None,
 ) -> float:
     """Return the point after which the line should leave an instrumental gap.
 
@@ -274,13 +297,35 @@ def _estimated_display_end(
         if next_start - token_end >= gap_threshold:
             end = token_end
     fills_whole_interval = end >= next_start - 0.25
-    if fills_whole_interval:
+    if fills_whole_interval and _uses_estimated_words(line, word_timing):
         visible_characters = sum(not char.isspace() for char in line.text)
         estimated_duration = max(3.0, min(8.0, 1.5 + visible_characters * 0.42))
         inferred_end = min(end, line.start + estimated_duration)
         if next_start - inferred_end >= gap_threshold:
             end = inferred_end
     return max(line.start + 0.01, end)
+
+
+def _display_timing(
+    lines: list[LyricLine], gap_threshold: float, word_timing: str | None = None,
+) -> tuple[list[float], dict[int, tuple[float, float]]]:
+    """Shared row cutoffs and instrumental gaps for ASS and the native preview."""
+    ends = []
+    breaks = {}
+    previous_end = 0.0
+    for index, line in enumerate(lines):
+        assert line.start is not None
+        following = lines[index + 1] if index + 1 < len(lines) else None
+        end = _estimated_display_end(line, following, gap_threshold, word_timing)
+        if index + 2 < len(lines):
+            successor = lines[index + 2]
+            assert successor.start is not None
+            end = max(line.start, min(end, successor.start))
+        ends.append(end)
+        if line.start - previous_end >= gap_threshold:
+            breaks[index] = (previous_end, line.start)
+        previous_end = max(previous_end, end)
+    return ends, breaks
 
 
 def _inactive_display_windows(
@@ -428,6 +473,7 @@ def _pronunciation_karaoke(
     unit: PronunciationUnit,
     line: LyricLine,
     style: AssStyle,
+    scale: float,
 ) -> str:
     assert line.start is not None and line.end is not None
     text = line.text
@@ -436,15 +482,16 @@ def _pronunciation_karaoke(
     source_timing = _pronunciation_source_timing(unit, line)
     if source_timing is not None:
         line_start_cs = round(line.start * 100)
-        source_start_cs = max(0, round(source_timing[0] * 100) - line_start_cs)
-        source_end_cs = max(source_start_cs + 1, round(source_timing[1] * 100) - line_start_cs)
+        onset, stop = (line.start + (value - line.start) * scale for value in source_timing)
+        source_start_cs = max(0, round(onset * 100) - line_start_cs)
+        source_end_cs = max(source_start_cs + 1, round(stop * 100) - line_start_cs)
         delay = source_start_cs
         sweep = source_end_cs - source_start_cs
     else:
         total_width = max(1.0, _text_width(text, style))
         start_ratio = _text_width(text[:start], style) / total_width
         end_ratio = _text_width(text[:end], style) / total_width
-        total_duration = max(0.01, line.end - line.start)
+        total_duration = max(0.01, (line.end - line.start) * scale)
         delay = max(0, round(total_duration * start_ratio * 100))
         sweep = max(1, round(total_duration * max(0.01, end_ratio - start_ratio) * 100))
     delay_tag = r"{\k" + str(delay) + "}" if delay else ""
@@ -473,31 +520,9 @@ def write_ass(document: LyricsDocument, style: AssStyle | None = None) -> str:
     countdown_drawing = _countdown_note_drawing(countdown_height)
     gap_threshold = max(1.0, float(style.countdown_gap_threshold))
     lead_in = max(0.5, float(style.countdown_lead_in))
-    estimated_render_ends = [
-        _estimated_display_end(
-            line,
-            lines[index + 1] if index + 1 < len(lines) else None,
-            gap_threshold,
-        )
-        for index, line in enumerate(lines)
-    ]
-    render_ends: list[float] = []
-    for index, (line, estimated_end) in enumerate(zip(lines, estimated_render_ends)):
-        assert line.start is not None
-        same_row_successor = lines[index + 2] if index + 2 < len(lines) else None
-        if same_row_successor is not None:
-            assert same_row_successor.start is not None
-            estimated_end = min(estimated_end, same_row_successor.start)
-        render_ends.append(max(line.start, estimated_end))
-
-    break_before: dict[int, tuple[float, float]] = {}
-    preceding_render_end = 0.0
-    for index, line in enumerate(lines):
-        assert line.start is not None
-        gap_start = preceding_render_end
-        if line.start - gap_start >= gap_threshold:
-            break_before[index] = (gap_start, line.start)
-        preceding_render_end = max(preceding_render_end, render_ends[index])
+    render_ends, break_before = _display_timing(
+        lines, gap_threshold, document.metadata.get("word_timing")
+    )
 
     waiting_windows = [
         _inactive_display_windows(lines, render_ends, break_before, index, lead_in)
@@ -634,8 +659,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     f"Translation,,0,0,0,,{{\\fad(120,180)}}"
                     f"{_escape_ass_text(line.translation)}"
                 )
+        scale = _karaoke_scale(line, render_end)
         if line.tokens:
-            lyric_text = _karaoke_text(line, render_end)
+            lyric_text = _karaoke_text(line, scale)
         else:
             lyric_text = _escape_ass_text(line.text)
         karaoke_style = "Karaoke" if index % 2 == 0 else "KaraokeLower"
@@ -658,6 +684,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     f"{ass_clock(line.start)},{ass_clock(render_end)},"
                     "Pronunciation,,0,0,0,,"
                     f"{{\\an2\\pos({x:.1f},{y:.1f})\\fad({fade_in},180)}}"
-                    f"{_pronunciation_karaoke(unit, line, style)}"
+                    f"{_pronunciation_karaoke(unit, line, style, scale)}"
                 )
     return header + "\n".join(events) + "\n"

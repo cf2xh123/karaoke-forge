@@ -11,6 +11,9 @@ from statistics import median
 from .models import KaraokeToken, LyricLine, LyricsDocument
 from .text import DisplayUnit, split_display_units
 
+_MIN_TIMELINE_SLOPE = 0.65
+_MAX_TIMELINE_SLOPE = 1.35
+
 
 class AlignmentError(RuntimeError):
     pass
@@ -188,9 +191,22 @@ def _sequence_alignment(
         recognized_midpoints = [(unit.start + unit.end) / 2 for unit in recognized]
         recognized_span = recognized_midpoints[-1] - recognized_midpoints[0]
         if target_span > 0.1 and recognized_span > 0.1:
-            target_progress = [(value - timed_target[0]) / target_span for value in timed_target]
+            origin = timed_target[0]
+            recognized_origin = recognized_midpoints[0]
+            if not _MIN_TIMELINE_SLOPE <= recognized_span / target_span <= _MAX_TIMELINE_SLOPE:
+                # Normalizing a partial transcript to a full song would spread
+                # one chorus over several repeats. Keep both on the same clock,
+                # shifting only enough to fit the shorter span inside the longer.
+                shift = median((
+                    0.0,
+                    recognized_midpoints[0] - origin,
+                    recognized_midpoints[-1] - timed_target[-1],
+                ))
+                recognized_origin = origin + shift
+                target_span = recognized_span = max(target_span, recognized_span)
+            target_progress = [(value - origin) / target_span for value in timed_target]
             recognized_progress = [
-                (value - recognized_midpoints[0]) / recognized_span
+                (value - recognized_origin) / recognized_span
                 for value in recognized_midpoints
             ]
     for column in range(1, columns):
@@ -204,10 +220,7 @@ def _sequence_alignment(
             similarity = _similarity(target_key, recognized_unit.key)
             match_score = _match_score(similarity, recognized_unit.confidence)
             if line_start_prior is not None and row == 1:
-                # Repeated choruses can have identical text scores inside an
-                # expanded local window. Prefer the occurrence nearest this
-                # (already drift-corrected) line, without banning large offsets
-                # when it is the only textual match.
+                # Prefer repeats near the drift-corrected start of this line.
                 match_score -= min(0.75, abs(recognized_unit.start - line_start_prior) * 0.15)
             if target_progress is not None and recognized_progress is not None:
                 match_score -= timing_prior * abs(
@@ -254,14 +267,19 @@ def _estimate_default_duration(recognized: list[_RecognizedUnit]) -> float:
     return min(0.8, max(0.08, median(durations)))
 
 
+def _maximum_anchor_duration(recognized: list[_RecognizedUnit]) -> float:
+    return max(1.5, _estimate_default_duration(recognized) * 6.0)
+
+
 def _interpolate_timings(
-    count: int,
+    target: list[_TargetUnit],
     mapping: dict[int, tuple[int, float]],
     recognized: list[_RecognizedUnit],
 ) -> list[tuple[float, float, float | None]]:
     if not mapping:
         raise AlignmentError("No lyric words could be matched to the speech recognition result.")
 
+    count = len(target)
     values: list[tuple[float, float, float | None] | None] = [None] * count
     for target_index, (recognized_index, _similarity_value) in mapping.items():
         unit = recognized[recognized_index]
@@ -289,6 +307,25 @@ def _interpolate_timings(
         # trusted word's sung duration. If there is no room, use minimum-length
         # estimates; the caller handles the resulting overlap conservatively.
         available = right_start - left_end
+        if (
+            target[left_index].line_index != target[right_index].line_index
+            and available > (missing + 1) * default_duration
+        ):
+            # Keep missed tails and pickups next to the words on their own
+            # line. Put excess silence between lines, including wholly missed
+            # ones, instead of making each missing syllable last many seconds.
+            breaks = {
+                index for index in range(left_index + 1, right_index + 1)
+                if target[index].line_index != target[index - 1].line_index
+            }
+            pause = (available - missing * default_duration) / len(breaks)
+            cursor = left_end
+            for index in range(left_index + 1, right_index):
+                if index in breaks:
+                    cursor += pause
+                values[index] = (cursor, cursor + default_duration, None)
+                cursor += default_duration
+            continue
         step = max(0.01, available / (missing + 1))
         leading_gap = step if available >= (missing + 1) * 0.01 else 0.0
         for offset in range(missing):
@@ -322,20 +359,72 @@ def _monotonic_timings(
     return output
 
 
-def _retains_acoustic_spans(
-    timings: list[tuple[float, float, float | None]], tokens: list[KaraokeToken],
+def _retains_acoustic_span(
+    raw_start: float, raw_end: float, start: float, end: float,
 ) -> bool:
     """Clamping cannot turn an outside/mostly discarded word into evidence."""
-    for (raw_start, raw_end, _confidence), token in zip(timings, tokens):
-        overlap = max(0.0, min(raw_end, token.end) - max(raw_start, token.start))
-        duration = max(0.01, raw_end - raw_start)
-        if overlap <= 0:
-            return False
-        # Permit timestamp rounding and small boundary corrections, but not a
-        # long recognized word compressed into a nominal 10 ms karaoke token.
-        if overlap < duration * 0.5 and duration - overlap > 0.05:
-            return False
-    return True
+    overlap = min(raw_end, end) - max(raw_start, start)
+    duration = max(0.01, raw_end - raw_start)
+    return overlap > 0 and (overlap >= duration * 0.5 or duration - overlap <= 0.05)
+
+
+def _refined_line_tokens(
+    source: LyricLine,
+    target: list[_TargetUnit],
+    mapping: dict[int, tuple[int, float]],
+    recognized: list[_RecognizedUnit],
+    *,
+    protect_existing_word_timing: bool,
+    timing_reference: LyricLine | None = None,
+) -> list[KaraokeToken] | None:
+    """Apply the same timeline and source protection to both refinement passes."""
+    assert source.start is not None and source.end is not None
+    minimum_duration = 0.01
+    if source.end - source.start < len(target) * minimum_duration:
+        return None
+
+    timings = _interpolate_timings(target, mapping, recognized)
+    tokens: list[KaraokeToken] = []
+    cursor = source.start
+    clamped_boundaries = 0
+    for index, (item, timing) in enumerate(zip(target, timings)):
+        raw_start, raw_end, confidence = timing
+        remaining = len(target) - index
+        latest_start = source.end - remaining * minimum_duration
+        latest_end = source.end - (remaining - 1) * minimum_duration
+        start = min(latest_start, max(cursor, raw_start))
+        end = min(latest_end, max(start + minimum_duration, raw_end))
+        if not _retains_acoustic_span(raw_start, raw_end, start, end):
+            return None
+        if abs(start - raw_start) > 0.05 or abs(end - raw_end) > 0.05:
+            clamped_boundaries += 1
+        tokens.append(KaraokeToken(item.unit.text, start, end, confidence))
+        cursor = end
+
+    if clamped_boundaries > len(tokens) * 0.25:
+        return None
+    if any(right.start < left.end - 1e-9 for left, right in pairwise(tokens)):
+        return None
+    if not protect_existing_word_timing:
+        return tokens
+    # Check the original as well as the coarse pass. Otherwise each pass
+    # could independently shift the same word by the full allowed amount.
+    limit = min(0.25, (source.end - source.start) * 0.12)
+    for reference in (source, timing_reference):
+        if reference is None or not reference.tokens:
+            continue
+        # Keep manually timed lyrics when even one word would be replaced
+        # with an estimate, retokenized or displaced beyond the safe envelope.
+        if len(reference.tokens) != len(tokens) or len(mapping) != len(tokens):
+            return None
+        for original, candidate in zip(reference.tokens, tokens):
+            if (
+                original.text != candidate.text
+                or abs(original.start - candidate.start) > limit
+                or abs(original.end - candidate.end) > limit
+            ):
+                return None
+    return tokens
 
 
 def _uniform_fallback_timings(
@@ -368,15 +457,30 @@ def _unmatched_line_indexes(
     )
 
 
+def _supported_indexes(
+    mapping: dict[int, tuple[int, float]],
+    recognized: list[_RecognizedUnit],
+    maximum_gap: float,
+) -> set[int]:
+    """Find matches adjacent in both lyrics and ASR, with no long pause between."""
+    supported = set()
+    for index, (position, _) in mapping.items():
+        if index + 1 not in mapping or mapping[index + 1][0] != position + 1:
+            continue
+        current, following = recognized[position], recognized[position + 1]
+        if current.start <= following.start <= current.end + maximum_gap:
+            supported.update((index, index + 1))
+    return supported
+
+
 def _trusted_timing_mapping(
     mapping: dict[int, tuple[int, float]],
     recognized: list[_RecognizedUnit],
 ) -> dict[int, tuple[int, float]]:
     """Keep acoustically credible, context-supported matches as timing anchors."""
 
-    trusted: dict[int, tuple[int, float]] = {}
-    typical_duration = _estimate_default_duration(recognized)
-    maximum_anchor_duration = max(1.5, typical_duration * 6.0)
+    candidates: dict[int, tuple[int, float]] = {}
+    maximum_anchor_duration = _maximum_anchor_duration(recognized)
     for target_index, (recognized_index, similarity) in mapping.items():
         if similarity < 0.8:
             continue
@@ -385,16 +489,18 @@ def _trusted_timing_mapping(
             continue
         if unit.end - unit.start > maximum_anchor_duration:
             continue
-        supported = any(
-            neighbor in mapping
-            and mapping[neighbor][0] == recognized_index + (neighbor - target_index)
-            and mapping[neighbor][1] >= 0.8
-            for neighbor in (target_index - 1, target_index + 1)
-        )
+        candidates[target_index] = (recognized_index, similarity)
+
+    # An unreliable word must not turn another borderline match into an
+    # acoustic anchor just because their decoded text happens to be adjacent.
+    trusted: dict[int, tuple[int, float]] = {}
+    supported = _supported_indexes(candidates, recognized, maximum_anchor_duration)
+    for target_index, (recognized_index, similarity) in candidates.items():
+        unit = recognized[recognized_index]
         strong_isolated = similarity == 1.0 and (
             unit.confidence is None or unit.confidence >= 0.72
         )
-        if supported or strong_isolated:
+        if target_index in supported or strong_isolated:
             trusted[target_index] = (recognized_index, similarity)
     return trusted
 
@@ -407,22 +513,30 @@ def _representative_timing_mapping(
 ) -> dict[int, tuple[int, float]]:
     """Use only trusted anchors when they represent most of the detected song."""
 
-    if len(trusted) < 2:
-        return mapping
-    trusted_indexes = sorted(trusted)
-    target_span = trusted_indexes[-1] - trusted_indexes[0]
-    if count > 1 and target_span / (count - 1) < 0.60:
-        return mapping
+    if len(trusted) == len(mapping):
+        return trusted
 
-    mapped_indexes = sorted(mapping)
-    mapped_start = recognized[mapping[mapped_indexes[0]][0]].start
-    mapped_end = recognized[mapping[mapped_indexes[-1]][0]].end
-    trusted_start = recognized[trusted[trusted_indexes[0]][0]].start
-    trusted_end = recognized[trusted[trusted_indexes[-1]][0]].end
-    mapped_span = mapped_end - mapped_start
-    if mapped_span > 0.1 and (trusted_end - trusted_start) / mapped_span < 0.60:
-        return mapping
-    return trusted
+    # Sparse anchors must not collapse a complete song to a few seconds. Keep
+    # runs of weak matches for recovery, but never reinstate isolated outliers
+    # or implausibly long words that would push later trusted words forward.
+    maximum_duration = _maximum_anchor_duration(recognized)
+    weak = {
+        index: (position, similarity)
+        for index, (position, similarity) in mapping.items()
+        if index not in trusted
+        and recognized[position].end - recognized[position].start <= maximum_duration
+    }
+    supported = _supported_indexes(weak, recognized, maximum_duration)
+    if not supported:
+        return trusted
+    recovery = trusted | {index: weak[index] for index in supported}
+    if len(trusted) < 2 or max(trusted) - min(trusted) < (count - 1) * 0.60:
+        return recovery
+
+    def span(matches: dict[int, tuple[int, float]]) -> float:
+        return recognized[matches[max(matches)][0]].end - recognized[matches[min(matches)][0]].start
+
+    return trusted if span(trusted) >= span(recovery) * 0.60 else recovery
 
 
 def _plausible_anchor_chain(anchors: list[_TimelineAnchor]) -> list[_TimelineAnchor]:
@@ -441,7 +555,7 @@ def _plausible_anchor_chain(anchors: list[_TimelineAnchor]) -> list[_TimelineAnc
             if source_delta <= 0.02:
                 continue
             slope = detected_delta / source_delta
-            if not 0.65 <= slope <= 1.35:
+            if not _MIN_TIMELINE_SLOPE <= slope <= _MAX_TIMELINE_SLOPE:
                 continue
             candidate_score = (
                 best_scores[candidate_index][0] + 1,
@@ -533,7 +647,9 @@ def _timeline_anchors(
         for right in monotonic[left_index + 1 :]
         if right.source - left.source >= 2.0
     ]
-    baseline_slope = min(1.35, max(0.65, median(slopes) if slopes else 1.0))
+    baseline_slope = min(
+        _MAX_TIMELINE_SLOPE, max(_MIN_TIMELINE_SLOPE, median(slopes) if slopes else 1.0)
+    )
     baseline_offset = median(
         anchor.detected - baseline_slope * anchor.source for anchor in monotonic
     )
@@ -562,8 +678,8 @@ def _timeline_anchors(
         if smoothed:
             source_delta = anchor.source - smoothed[-1].source
             detected = min(
-                smoothed[-1].detected + source_delta * 1.35,
-                max(smoothed[-1].detected + source_delta * 0.65, detected),
+                smoothed[-1].detected + source_delta * _MAX_TIMELINE_SLOPE,
+                max(smoothed[-1].detected + source_delta * _MIN_TIMELINE_SLOPE, detected),
             )
         smoothed.append(
             _TimelineAnchor(
@@ -639,7 +755,7 @@ def align_document(
         len(target), mapping, trusted_mapping, recognized
     )
     timings = (
-        _interpolate_timings(len(target), timing_mapping, recognized)
+        _interpolate_timings(target, timing_mapping, recognized)
         if timing_mapping
         else _uniform_fallback_timings(len(target), recognized)
     )
@@ -750,7 +866,7 @@ def refine_timed_document(
         if protect_existing_word_timing
         else _timeline_anchors(target, trusted_global_mapping, recognized)
     )
-    working_lyrics = _correct_timeline_drift(lyrics, anchors) if anchors else lyrics
+    working_lyrics = _correct_timeline_drift(lyrics, anchors) if anchors else copy.deepcopy(lyrics)
     report = AlignmentReport(
         target_units=len(target),
         recognized_units=len(recognized),
@@ -772,43 +888,24 @@ def refine_timed_document(
             f"{minimum_coverage:.1%}. Check the lyrics, language, or use vocal separation."
         )
 
-    recognized_by_line: dict[int, list[int]] = {}
-    for target_index, (recognized_index, _similarity_value) in trusted_global_mapping.items():
-        recognized_by_line.setdefault(target[target_index].line_index, []).append(recognized_index)
-
-    refined_lines: list[LyricLine] = []
-    refined_count = 0
     refined_line_indices: list[str] = []
     for line_index, source in enumerate(working_lyrics.lines):
         if source.hidden:
-            refined_lines.append(copy.deepcopy(source))
             continue
         assert source.start is not None and source.end is not None
         display_units = split_display_units(source.text)
         if not display_units:
-            # Timed LRC files commonly use an empty timestamped row to mark an
-            # instrumental break. It has no words to align, but its boundary is
-            # still part of the source timeline and must survive refinement.
-            refined_lines.append(copy.deepcopy(source))
+            # Preserve empty timestamped LRC rows marking instrumental breaks.
             continue
 
-        # Use the drift-corrected source window plus the globally matched
-        # context. The latter lets a line recover even after the source LRC has
-        # drifted beyond the old fixed ±0.35 second search window.
-        window_margin = min(1.25, max(0.15, (source.end - source.start) * 0.12))
-        window_start = source.start - window_margin
-        window_end = source.end + window_margin
-        global_indexes = recognized_by_line.get(line_index, [])
-        if global_indexes:
-            window_start = min(window_start, recognized[min(global_indexes)].start - 0.45)
-            window_end = max(window_end, recognized[max(global_indexes)].end + 0.45)
+        # After global drift correction, a word outside this line can never
+        # pass the boundary checks. Filter it before matching so a more
+        # confident repeat in the next line cannot displace a valid match.
         candidates = [
-            unit
-            for unit in recognized
-            if unit.end >= window_start and unit.start <= window_end
+            unit for unit in recognized
+            if _retains_acoustic_span(unit.start, unit.end, source.start, source.end)
         ]
         if not candidates:
-            refined_lines.append(copy.deepcopy(source))
             continue
 
         line_target = [_TargetUnit(line_index=0, unit=unit) for unit in display_units]
@@ -816,7 +913,6 @@ def refine_timed_document(
             line_target, candidates, line_start_prior=source.start,
         )
         if not line_mapping:
-            refined_lines.append(copy.deepcopy(source))
             continue
         line_similarities = [value[1] for value in line_mapping.values()]
         trusted_line_mapping = _trusted_timing_mapping(line_mapping, candidates)
@@ -839,101 +935,24 @@ def refine_timed_document(
                 and (exact_coverage >= 0.25 or line_coverage >= 0.85)
             )
         if not reliable:
-            refined_lines.append(copy.deepcopy(source))
             continue
 
-        timings = _interpolate_timings(
-            len(line_target),
-            trusted_line_mapping or line_mapping,
-            candidates,
+        tokens = _refined_line_tokens(
+            source, line_target, trusted_line_mapping, candidates,
+            protect_existing_word_timing=protect_existing_word_timing,
         )
-        tokens: list[KaraokeToken] = []
-        cursor = source.start
-        clamped_boundaries = 0
-        minimum_token_duration = 0.01
-        if source.end - source.start < len(display_units) * minimum_token_duration:
-            refined_lines.append(copy.deepcopy(source))
-            continue
-        for token_index, (display_unit, timing) in enumerate(zip(display_units, timings)):
-            raw_start, raw_end, confidence = timing
-            remaining = len(display_units) - token_index
-            latest_start = source.end - remaining * minimum_token_duration
-            latest_end = source.end - (remaining - 1) * minimum_token_duration
-            start = min(latest_start, max(cursor, source.start, raw_start))
-            end = min(latest_end, max(start + minimum_token_duration, raw_end))
-            if abs(start - raw_start) > 0.05 or abs(end - raw_end) > 0.05:
-                clamped_boundaries += 1
-            tokens.append(
-                KaraokeToken(
-                    text=display_unit.text,
-                    start=start,
-                    end=end,
-                    confidence=confidence,
-                )
-            )
-            cursor = end
+        if tokens is not None:
+            source.tokens = tokens
+            refined_line_indices.append(str(line_index + 1))
 
-        if any(right.start < left.end - 1e-9 for left, right in pairwise(tokens)):
-            refined_lines.append(copy.deepcopy(source))
-            continue
-        if clamped_boundaries > len(tokens) * 0.25 or not _retains_acoustic_spans(timings, tokens):
-            refined_lines.append(copy.deepcopy(source))
-            continue
-
-        if protect_existing_word_timing and source.tokens:
-            same_tokenization = len(source.tokens) == len(tokens) and all(
-                original.text == candidate.text
-                for original, candidate in zip(source.tokens, tokens)
-            )
-            if not same_tokenization:
-                refined_lines.append(copy.deepcopy(source))
-                continue
-            boundary_shifts = [
-                abs(original.start - candidate.start)
-                for original, candidate in zip(source.tokens, tokens)
-            ] + [
-                abs(original.end - candidate.end)
-                for original, candidate in zip(source.tokens, tokens)
-            ]
-            # One badly displaced word can crush every remaining token even
-            # when the median shift looks harmless. Trusted/manual timing wins
-            # unless every proposed boundary stays inside the safe envelope.
-            if max(boundary_shifts, default=0.0) > min(
-                0.25,
-                (source.end - source.start) * 0.12,
-            ):
-                refined_lines.append(copy.deepcopy(source))
-                continue
-
-        refined_lines.append(
-            LyricLine(
-                text=source.text,
-                start=source.start,
-                end=source.end,
-                tokens=tokens,
-                translation=source.translation,
-                pronunciation=source.pronunciation,
-                pronunciation_units=copy.deepcopy(source.pronunciation_units),
-                hidden=source.hidden,
-            )
-        )
-        refined_count += 1
-        refined_line_indices.append(str(line_index + 1))
-
-    metadata = dict(working_lyrics.metadata)
+    metadata = working_lyrics.metadata
+    refined_count = len(refined_line_indices)
     if refined_count or anchors:
         metadata["word_timing"] = "audio-refined"
     metadata["audio_refined_lines"] = str(refined_count)
     metadata["audio_refined_line_indices"] = ",".join(refined_line_indices)
     metadata["audio_preserved_lines"] = str(len(lyrics.lines) - refined_count)
-    return (
-        LyricsDocument(
-            lines=refined_lines,
-            metadata=metadata,
-            source_format=lyrics.source_format,
-        ),
-        report,
-    )
+    return working_lyrics, report
 
 
 def apply_forced_line_alignments(
@@ -942,15 +961,20 @@ def apply_forced_line_alignments(
     *,
     minimum_coverage: float = 0.2,
     protect_existing_word_timing: bool = False,
+    timing_reference: LyricsDocument | None = None,
 ) -> tuple[LyricsDocument, int]:
     """Safely apply exact-text acoustic timings without a second global alignment.
 
     Each line is evaluated independently. This is important for duet/overlapping
     lyrics: a global monotonic cursor would otherwise push the second voice behind
     the first even though they are meant to be sung at the same time.
+    For protected two-pass refinement, timing_reference contains the same
+    lines before the coarse pass.
     """
 
     lyrics.require_timed()
+    if timing_reference is not None and len(timing_reference.lines) != len(lyrics.lines):
+        raise AlignmentError("Timing reference and coarse lyrics have different line counts.")
     output = copy.deepcopy(lyrics)
     accepted_lines = 0
     accepted_line_indices: list[int] = []
@@ -979,9 +1003,9 @@ def apply_forced_line_alignments(
             unit.confidence for unit in recognized if unit.confidence is not None
         ]
         mean_confidence = sum(confidences) / len(confidences) if confidences else 0.0
-        typical_duration = _estimate_default_duration(recognized)
+        maximum_duration = _maximum_anchor_duration(recognized)
         abnormal_duration = any(
-            unit.end - unit.start > max(1.5, typical_duration * 6.0)
+            unit.end - unit.start > maximum_duration
             for unit in recognized
         )
         reliable = (
@@ -995,65 +1019,14 @@ def apply_forced_line_alignments(
         if not reliable:
             continue
 
-        timings = _interpolate_timings(len(line_target), mapping, recognized)
-        if source.end - source.start < len(display_units) * 0.01:
-            continue
-        tokens: list[KaraokeToken] = []
-        cursor = source.start
-        clamped_boundaries = 0
-        for token_index, (display_unit, timing) in enumerate(zip(display_units, timings)):
-            raw_start, raw_end, confidence = timing
-            remaining = len(display_units) - token_index
-            latest_start = source.end - remaining * 0.01
-            latest_end = source.end - (remaining - 1) * 0.01
-            start = min(latest_start, max(cursor, source.start, raw_start))
-            end = min(latest_end, max(start + 0.01, raw_end))
-            if abs(start - raw_start) > 0.05 or abs(end - raw_end) > 0.05:
-                clamped_boundaries += 1
-            tokens.append(
-                KaraokeToken(
-                    text=display_unit.text,
-                    start=start,
-                    end=end,
-                    confidence=confidence,
-                )
-            )
-            cursor = end
-
-        if any(right.start < left.end - 1e-9 for left, right in pairwise(tokens)):
-            continue
-        if clamped_boundaries > len(tokens) * 0.25 or not _retains_acoustic_spans(timings, tokens):
-            continue
-        if protect_existing_word_timing and source.tokens:
-            same_tokenization = len(source.tokens) == len(tokens) and all(
-                original.text == candidate.text
-                for original, candidate in zip(source.tokens, tokens)
-            )
-            if not same_tokenization:
-                continue
-            boundary_shifts = [
-                abs(original.start - candidate.start)
-                for original, candidate in zip(source.tokens, tokens)
-            ] + [
-                abs(original.end - candidate.end)
-                for original, candidate in zip(source.tokens, tokens)
-            ]
-            if max(boundary_shifts, default=0.0) > min(
-                0.25,
-                (source.end - source.start) * 0.12,
-            ):
-                continue
-
-        output.lines[line_index] = LyricLine(
-            text=source.text,
-            start=source.start,
-            end=source.end,
-            tokens=tokens,
-            translation=source.translation,
-            pronunciation=source.pronunciation,
-            pronunciation_units=copy.deepcopy(source.pronunciation_units),
-            hidden=source.hidden,
+        tokens = _refined_line_tokens(
+            source, line_target, trusted_mapping, recognized,
+            protect_existing_word_timing=protect_existing_word_timing,
+            timing_reference=timing_reference.lines[line_index] if timing_reference else None,
         )
+        if tokens is None:
+            continue
+        source.tokens = tokens
         accepted_lines += 1
         accepted_line_indices.append(line_index + 1)
 
